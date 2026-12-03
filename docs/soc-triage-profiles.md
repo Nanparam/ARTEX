@@ -153,15 +153,23 @@ command line) cannot hijack your agents. The first two are operational configura
 ### 1. Strip the default tool registry (per-agent tool bindings)
 
 Ensure `bash`, `terminal`, `python_exec`, and all offensive binaries are **unbound** from the
-`soc_investigator` and `soc_responder` agents — not just omitted from the prompt. In ARTEX,
-built-in tools are bound per agent (`wireTools` in `server/assembly.go`, resolved per
-`agentKey`), and `interactive_shell=false` (already seeded for the SOC agents) keeps the
-interactive shell off.
+`soc_investigator` and `soc_responder` agents — not just omitted from the prompt.
 
+**Enforced in code (harness level).** `soc_investigator` and `soc_responder` are registered as
+pure orchestration/read-only chat agents in `isOrchestrationChatAgent()`
+(`agent/chat.go`). The chat runner therefore gives them **no SDK DefaultTools** (no Bash /
+Read / Write / Edit / MultiEdit / LS / Glob / Grep) and **no WebFetch** — only their bound
+Sentinel-MCP / SOAR-webhook / platform tools (`chatBaseTools` / `assembleChatTools`). This is
+the same mechanism upstream uses for `auto` (issue #544), so a prompt-injection string in a log
+value cannot reach a shell even if it tries. `soc_planner` is deliberately NOT gated — it
+dispatches to the workers and reads evidence. `interactive_shell=false` is also seeded for all
+three SOC agents.
+
+Remaining per-agent binding you still configure in **System → Agents**:
 - `soc_investigator`: bind **only** the read-only Sentinel MCP tools (`GetIncidentById`,
   `ListAlerts`, `RunAdvancedHuntingQuery`, entity-analyzer tools).
 - `soc_responder`: bind **only** the Azure Logic App SOAR webhook / custom Response MCP tool.
-- Both: leave bash/shell/offensive domain tools **unbound**.
+- Both: no bash/shell/offensive domain tools (already denied by the harness gate above).
 
 ### 2. Delimit untrusted log data (already provided by ARTEX)
 

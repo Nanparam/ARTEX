@@ -89,8 +89,18 @@ func chatWorkDirSpec(workDir string) string {
 // isOrchestrationChatAgent reports whether a chat agent key is a pure
 // orchestrator that dispatches work through platform/task tools instead of
 // running shell, file, or HTTP tools itself.
+//
+// The defensive SOC investigation and response workers are included: they are
+// read-only / single-action agents bound only to Sentinel-MCP / SOAR-webhook
+// tools, and must never get Bash, file, or WebFetch tools at the harness level
+// (not just suppressed in the prompt). soc_planner is NOT here — it dispatches
+// and reads evidence, mirroring how "auto" stays the only pentest orchestrator.
 func isOrchestrationChatAgent(agentKey string) bool {
-	return agentKey == "auto"
+	switch agentKey {
+	case "auto", "soc_investigator", "soc_responder":
+		return true
+	}
+	return false
 }
 
 // chatSystem renders the DB-managed prompt body for agentKey. Custom agents have
