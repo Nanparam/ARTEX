@@ -22,13 +22,16 @@ var noTargetTools = toolSet(
 	"Read", "Write", "Edit", "MultiEdit", "LS", "Glob", "Grep",
 	"TodoWrite", "sleep", "TaskOutput", "TaskStop", "TaskList",
 	// exploration graph, assets, findings, goals (agent.ToolSet)
-	"graph_overview", "list_findings", "list_facts", "node_detail", "expand_digest",
+	"report_planning_wait", "list_planning_continuations", "get_intent_context",
+	"graph_overview", "lease_status", "wait_for_lease", "task_brief", "list_findings", "list_facts", "node_detail", "expand_digest",
 	"get_worker_output", "get_worker_trace", "search_all_worker_traces",
-	"add_hint", "add_intent", "steer_work", "kill_work",
+	"add_hint", "add_intent", "upsert_hypothesis", "record_capability", "steer_work", "kill_work",
 	"set_goals", "set_constraints", "list_goals", "prove_goal", "goal_met",
 	"insert_assets", "add_company_scope", "add_task_scope", "list_assets",
 	"list_untested_assets", "list_companies", "report_finding", "record_fact",
 	"save_task_credential", "list_task_credentials", "ingest_bbot", "ingest_scan_output", "record_coverage",
+	// taxonomy lookup: the input is an id or a keyword, never a connection
+	"knowledge_lookup",
 	// cross-task orchestration, findings and retests (server)
 	"list_tasks", "list_llm_profiles", "spawn_task", "pause_task", "get_task_graph",
 	"list_task_findings", "add_task_hint", "get_task_worker_trace",
@@ -36,6 +39,9 @@ var noTargetTools = toolSet(
 	"update_finding_report", "get_finding_traffic", "bind_finding_traffic",
 	"get_finding_retest_context", "record_finding_retest_result",
 	"delete_assets_by_host", "create_skill", "update_skill_file",
+	// local static analysis: inputs are paths, job ids and filters, never a connection
+	"ghidra_status", "ghidra_analyze", "ghidra_job", "ghidra_functions",
+	"ghidra_decompile", "ghidra_strings", "ghidra_attack_surface",
 	// the operator runs the command, not the platform
 	"ask_operator",
 	// recorded traffic
@@ -65,18 +71,32 @@ func ExtractTargets(toolName string, input []byte) []Target {
 	return extractDeclared(toolName, input).targets
 }
 
+// UnwrapExtraTool returns the tool an ExecuteExtraTool call runs and that
+// tool's input. The hook and the target gate see the wrapper, never the inner
+// name: the target gate reads the inner call through this function, and the
+// guard evaluates the intercept rules on it. ok is false when toolName is not
+// the wrapper, or when the wrapper input declares no inner tool (the wrapper
+// then runs nothing).
+func UnwrapExtraTool(toolName string, input []byte) (inner string, innerInput []byte, ok bool) {
+	if toolName != executeExtraTool {
+		return toolName, input, false
+	}
+	var in struct {
+		ToolName string          `json:"tool_name"`
+		Params   json.RawMessage `json:"params"`
+	}
+	if json.Unmarshal(input, &in) != nil || in.ToolName == "" || in.ToolName == executeExtraTool {
+		return toolName, input, false
+	}
+	return in.ToolName, in.Params, true
+}
+
 // extractDeclared reads what a tool call declares: its targets, as
 // ExtractTargets returns them, and the URLs it writes, as written, for the URL
 // block rules. A URL is kept only when it names a target.
 func extractDeclared(toolName string, input []byte) targetList {
-	if toolName == executeExtraTool {
-		var in struct {
-			ToolName string          `json:"tool_name"`
-			Params   json.RawMessage `json:"params"`
-		}
-		if json.Unmarshal(input, &in) == nil && in.ToolName != "" && in.ToolName != executeExtraTool {
-			toolName, input = in.ToolName, in.Params
-		}
+	if inner, innerInput, ok := UnwrapExtraTool(toolName, input); ok {
+		toolName, input = inner, innerInput
 	}
 	if noTargetTools[toolName] {
 		return targetList{}
@@ -195,6 +215,12 @@ func (l *targetList) scan(s string) {
 		return
 	}
 	b := []byte(s)
+	// Left context for the subscript guard below must come from the
+	// original bytes: a matched bracket is blanked as it is read, so by
+	// the time a chained subscript like `a[1][::2]` is examined, the `]`
+	// before it has been blanked and no longer proves the glue.
+	orig := make([]byte, len(b))
+	copy(orig, b)
 	blank := func(from, to int) {
 		for i := from; i < to; i++ {
 			b[i] = ' '
@@ -228,6 +254,19 @@ func (l *targetList) scan(s string) {
 		return found
 	})
 	each(reBracketed, func(m []int) bool {
+		if m[0] > 0 && (isWord(orig[m[0]-1]) || orig[m[0]-1] == ']' || orig[m[0]-1] == ')') {
+			// Not a bracketed address: a subscript glued to an expression.
+			// A bracketed IPv6 stands at the edge of a token or follows `:`,
+			// `/` or `@` in a URL; it is never glued to a word character, and
+			// never glued to the `]` or `)` that close a subscript or a call.
+			// `d[::2][::-1]` is a Python step slice, `a[1][::2]` a chained
+			// subscript and `f()[::2]` a subscript on a call result: the
+			// brackets hold slice bounds that happen to read as a valid
+			// address. Consume the subscript, so the IPv6 rule below does not
+			// read the same bounds again.
+			blank(m[0], m[1])
+			return false
+		}
 		a, err := netip.ParseAddr(string(b[m[2]:m[3]]))
 		if err != nil {
 			return false

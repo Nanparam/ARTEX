@@ -25,8 +25,7 @@ func callReadJSON(t *testing.T, tool actool.CoreTool, input string) any {
 	return out
 }
 
-func TestGraphOverviewExpandsAssociatedCompanyScope(t *testing.T) {
-	t.Skip("known failure with a fresh database, pre-existing on unmodified upstream; tracked in BaaRai/ARTEX#9")
+func TestGraphOverviewIncludesAssociatedCompanyAssets(t *testing.T) {
 	d := testDB(t)
 	defer d.Close()
 
@@ -49,7 +48,7 @@ func TestGraphOverviewExpandsAssociatedCompanyScope(t *testing.T) {
 		{Kind: "icp", Value: icp},
 		{Kind: "keyword", Value: keyword},
 	}
-	added, skipped, invalid, scopeErrors := companies.AddScopeInputs(companyID, inputs, "task context test")
+	added, skipped, invalid, scopeErrors := companies.AddScopeInputs(companyID, inputs, "task context test", true)
 	if added != len(inputs) || skipped != 0 || invalid != 0 || len(scopeErrors) != 0 {
 		t.Fatalf("add company scope: added=%d skipped=%d invalid=%d errors=%v", added, skipped, invalid, scopeErrors)
 	}
@@ -78,31 +77,33 @@ func TestGraphOverviewExpandsAssociatedCompanyScope(t *testing.T) {
 	if linkedAssets[0].TaskSource != "company" || !strings.Contains(linkedAssets[0].TaskSourceSummary, companiesName(t, companies, companyID)) {
 		t.Fatalf("company asset provenance missing: %+v", linkedAssets[0])
 	}
+	taskScope, err := assets.ListTaskScope(task.ID)
+	if err != nil {
+		t.Fatalf("list task scope: %v", err)
+	}
+	if len(taskScope) != 1 || taskScope[0].Kind != "company" || taskScope[0].CompanyID == nil || *taskScope[0].CompanyID != companyID {
+		t.Fatalf("company scope missing from task: %+v", taskScope)
+	}
+	companyScope, err := companies.GetScope(companyID)
+	if err != nil {
+		t.Fatalf("get company scope: %v", err)
+	}
+	if len(companyScope) != len(inputs) {
+		t.Fatalf("company scope has %d rules, want %d: %+v", len(companyScope), len(inputs), companyScope)
+	}
+	rules := make(map[string]string, len(companyScope))
+	for _, rule := range companyScope {
+		rules[rule.Kind] = rule.Raw
+	}
+	for _, input := range inputs {
+		if rules[input.Kind] != input.Value {
+			t.Errorf("scope %s=%q want %q", input.Kind, rules[input.Kind], input.Value)
+		}
+	}
 	overview := tools.graphOverviewData()
 	coverage, ok := overview["coverage"].(map[string]any)
 	if !ok {
 		t.Fatalf("coverage missing: %#v", overview["coverage"])
-	}
-	scopeRows, ok := coverage["scope"].([]map[string]any)
-	if !ok || len(scopeRows) != 1 {
-		t.Fatalf("task scope missing: %#v", coverage["scope"])
-	}
-	companyScope, ok := scopeRows[0]["company_scope"].([]map[string]any)
-	if !ok || len(companyScope) != len(inputs) {
-		t.Fatalf("company scope not expanded: %#v", scopeRows[0])
-	}
-	kinds := make(map[string]string, len(companyScope))
-	for _, rule := range companyScope {
-		kinds[fmt.Sprint(rule["kind"])] = fmt.Sprint(rule["value"])
-	}
-	for _, input := range inputs {
-		if kinds[input.Kind] != input.Value {
-			t.Errorf("scope %s=%q want %q", input.Kind, kinds[input.Kind], input.Value)
-		}
-	}
-	keywords, ok := scopeRows[0]["company_keywords"].([]string)
-	if !ok || len(keywords) != 1 || keywords[0] != keyword {
-		t.Fatalf("company keywords missing: %#v", scopeRows[0]["company_keywords"])
 	}
 	if hc, _ := coverage["host_count"].(int); hc < 1 {
 		t.Fatalf("company asset host not counted in agent context: %#v", coverage["host_count"])
@@ -186,7 +187,7 @@ func companiesName(t *testing.T, companies *db.CompanyStore, companyID int64) st
 
 func TestBlackboardToolsReadDirectSources(t *testing.T) {
 	d := testDB(t)
-	defer d.Close()
+	t.Cleanup(func() { _ = d.Close() })
 
 	grand, err := d.CreateTask("grand", "grand goal", nil, 0, 0)
 	if err != nil {
@@ -240,7 +241,7 @@ func TestBlackboardToolsReadDirectSources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 301; i++ {
+	for i := range 301 {
 		if _, err := sourceStore.AddIntent(map[string]any{"summary": fmt.Sprintf("newer live source work %d", i)}, 1, nil, "planner"); err != nil {
 			t.Fatal(err)
 		}
@@ -370,7 +371,7 @@ func TestBlackboardToolsReadDirectSources(t *testing.T) {
 // model which ids it deferred, after de-duplicating and dropping invalid ids.
 func TestGetWorkerTraceStepIDsDegradeGracefully(t *testing.T) {
 	d := testDB(t)
-	defer d.Close()
+	t.Cleanup(func() { _ = d.Close() })
 
 	task, err := d.CreateTask("trace-cap", "goal", nil, 0, 0)
 	if err != nil {

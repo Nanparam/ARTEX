@@ -26,7 +26,7 @@ func openRewriteRules(t *testing.T) *DB {
 	t.Helper()
 	d, err := Open(testDSN(t))
 	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
+		SkipPGUnavailable(t, err)
 	}
 	clean := func() { d.Exec(`DELETE FROM traffic_rewrite_rules WHERE name LIKE 't-rw-%'`) }
 	clean()
@@ -186,7 +186,7 @@ func TestTrafficRewriteRuleCRUDSealed(t *testing.T) {
 func TestTrafficRewriteRuleLimits(t *testing.T) {
 	d := openRewriteRules(t)
 	var enabled, disabled []int64
-	for i := 0; i < MaxTrafficRewriteRules; i++ {
+	for i := range MaxTrafficRewriteRules {
 		on := i < MaxEnabledTrafficRewriteRules
 		r, err := d.CreateTrafficRewriteRule(rewriteRule(fmt.Sprintf("t-rw-limit-%03d", i), on))
 		if err != nil {

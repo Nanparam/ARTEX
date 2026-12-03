@@ -141,7 +141,7 @@ func TestTargetOnlyGuardRecordsBlocksOnly(t *testing.T) {
 		{"add_intent", `{"summary":"probe https://app.example.com/"}`}, {"shell_send", `{"text":"nc 203.0.113.7 22\n"}`},
 		{"ExecuteExtraTool", `{"tool_name":"mcp__scan__run","params":{"target":"203.0.113.7"}}`},
 	}
-	for round := 0; round < 50; round++ {
+	for range 50 {
 		for _, c := range calls {
 			if block, msg := pre(g, ctx, c.tool, c.input); block {
 				t.Fatalf("%s blocked: %s", c.tool, msg)
@@ -325,14 +325,15 @@ func newGateDB(t *testing.T) *gateDB {
 	t.Helper()
 	dsn, _, err := db.DSN()
 	if err != nil {
-		t.Skipf("no database config (%v) - skipping", err)
+		db.SkipPGUnavailable(t, err)
 	}
 	d, err := db.Open(dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { d.Close() })
-	task, err := d.CreateTaskWithOptions("guard target gate", "the gate in the hook", db.TaskCreateOptions{})
+	on := true
+	task, err := d.CreateTaskWithOptions("guard target gate", "the gate in the hook", db.TaskCreateOptions{TargetGate: &on})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -530,7 +531,9 @@ func TestGateOffLeavesEveryBranchUnchanged(t *testing.T) {
 	for name, ctx := range off {
 		before := len(g.rows())
 		// 1. A tool outside the enabled set: passes, nothing is written.
-		for _, c := range []struct{ tool, input string }{{"Monitor", curl(deny)}, {"mcp__scan__run", `{"target":"203.0.113.7","note":"` + deny + `"}`}} {
+		// Monitor and ExecuteExtraTool are in the default set now, so use read-only
+		// tools and an MCP name (inner names are not in the set).
+		for _, c := range []struct{ tool, input string }{{"list_assets", curl(deny)}, {"mcp__scan__run", `{"target":"203.0.113.7","note":"` + deny + `"}`}} {
 			if block, msg := pre(guard, ctx, c.tool, c.input); block {
 				t.Fatalf("%s: %s blocked: %s", name, c.tool, msg)
 			}
