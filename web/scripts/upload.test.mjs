@@ -1,26 +1,43 @@
+import ts from "typescript";
+
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
-import ts from "typescript";
 
 const web = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const output = ts.transpileModule(fs.readFileSync(path.join(web, "src/lib/api.ts"), "utf8"), {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-}).outputText;
+const transpile = (file) =>
+  ts.transpileModule(fs.readFileSync(path.join(web, file), "utf8"), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+const output = transpile("src/lib/api.ts");
+// api.ts sends its requests through these two modules; they run for real.
+const helpers = { "@/lib/api-fetch": transpile("src/lib/api-fetch.ts"), "@/lib/auth": transpile("src/lib/auth.ts") };
 const MiB = 1024 * 1024;
 
 function setup(mock = false) {
   const requests = [];
   const forms = [];
   const exports = {};
-  vm.runInNewContext(output, {
-    exports,
+  const loaded = {};
+  const sandbox = (moduleExports) => ({
+    exports: moduleExports,
     require(name) {
       if (name === "@/lib/mock/enabled") return { MOCK: mock };
       if (name === "@/lib/mock/handler") return { mockHandle: () => assert.fail("unexpected mock request") };
+      if (name === "@/lib/sse") return { SSEStream: class {} };
+      // English passthrough: assertions below match the source (English) messages.
+      if (name === "@/i18n")
+        return { t: (key, vars) => key.replace(/\{(\w+)\}/g, (m, k) => (vars && k in vars ? String(vars[k]) : m)) };
+      if (name in helpers) {
+        if (!loaded[name]) {
+          loaded[name] = {};
+          vm.runInNewContext(helpers[name], sandbox(loaded[name]));
+        }
+        return loaded[name];
+      }
       throw new Error("Unexpected import: " + name);
     },
     FormData: class {
@@ -37,6 +54,7 @@ function setup(mock = false) {
       return { ok: true, json: async () => ({ attachments: [] }) };
     },
   });
+  vm.runInNewContext(output, sandbox(exports));
   return { api: exports.api, requests, forms };
 }
 
@@ -61,17 +79,17 @@ for (const scope of ["task", "session", "staging"]) {
       assert.equal(s.requests[0].url, "/api/chat/upload?scope=" + scope + "&id=42");
       assert.equal(s.requests[0].init.method, "POST");
       assert.equal(s.requests[0].init.body, s.forms[0]);
-      assert.deepEqual(s.forms[0].fields, files.map((file) => ["file", file]));
+      assert.deepEqual(
+        s.forms[0].fields,
+        files.map((file) => ["file", file]),
+      );
     }
   });
 }
 
 test("mock uploads enforce the same combined limit", async () => {
   const s = setup(true);
-  await assert.rejects(
-    s.api.chatUpload("staging", "42", [{ name: "app.apk", size: 512 * MiB + 1 }]),
-    /512 MiB/,
-  );
+  await assert.rejects(s.api.chatUpload("staging", "42", [{ name: "app.apk", size: 512 * MiB + 1 }]), /512 MiB/);
   const result = await s.api.chatUpload("staging", "42", [{ name: "app.apk", size: 512 * MiB }]);
   assert.equal(result.attachments[0].size, 512 * MiB);
   assert.equal(s.requests.length, 0);

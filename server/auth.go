@@ -5,11 +5,15 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"log"
 	"math/big"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -78,6 +82,9 @@ var jwtLegacyBaseDir = config.BaseDir
 func loadOrCreateJWTKey(keyDir, dataDir string) ([]byte, error) {
 	if err := os.MkdirAll(keyDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create jwt key dir: %w", err)
+	}
+	if err := os.Chmod(keyDir, 0o700); err != nil {
+		return nil, fmt.Errorf("chmod jwt key dir: %w", err)
 	}
 	path := filepath.Join(keyDir, jwtKeyFilename)
 	if _, err := os.Stat(path); os.IsNotExist(err) {
@@ -169,6 +176,13 @@ func samePath(a, b string) bool {
 	return a == b
 }
 
+// jwtIssuer and jwtAudience go into every new session token. Tokens issued
+// before they were added carry neither claim and are still accepted.
+const (
+	jwtIssuer   = "artex"
+	jwtAudience = "artex-api"
+)
+
 // sessionClaims carries the password version the token was signed under.
 // Two changes in the same second get different versions, so a cutoff based on
 // the issued-at second cannot leave the older token valid.
@@ -187,6 +201,8 @@ func signJWTVersion(key []byte, version int64) (string, error) {
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, sessionClaims{
 		Pwd: version,
 		RegisteredClaims: jwt.RegisteredClaims{
+			Issuer:    jwtIssuer,
+			Audience:  jwt.ClaimStrings{jwtAudience},
 			Subject:   "ARTEX",
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(jwtTTL)),
 			IssuedAt:  jwt.NewNumericDate(time.Now()),
@@ -194,18 +210,33 @@ func signJWTVersion(key []byte, version int64) (string, error) {
 	}).SignedString(key)
 }
 
-// verifyJWT returns true when tokenStr is a valid, non-expired HS256 token.
-// version 0 means no password change is stored yet, and any valid token is
-// accepted. A later version requires the token's pwd claim to equal it.
-func verifyJWT(tokenStr string, key []byte, version int64) bool {
+// parseSessionJWT returns the claims of tokenStr when it is a valid,
+// non-expired session token. Only HS256 is accepted. The iss and aud claims
+// are checked when present; tokens issued before they were added have neither.
+func parseSessionJWT(tokenStr string, key []byte) (*sessionClaims, bool) {
 	claims := &sessionClaims{}
-	t, err := jwt.ParseWithClaims(tokenStr, claims, func(t *jwt.Token) (any, error) {
-		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("unexpected signing method")
-		}
+	t, err := jwt.ParseWithClaims(tokenStr, claims, func(*jwt.Token) (any, error) {
 		return key, nil
-	})
+	}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}))
 	if err != nil || !t.Valid {
+		return nil, false
+	}
+	if claims.Issuer != "" && claims.Issuer != jwtIssuer {
+		return nil, false
+	}
+	if len(claims.Audience) > 0 && !slices.Contains(claims.Audience, jwtAudience) {
+		return nil, false
+	}
+	return claims, true
+}
+
+// verifyJWT returns true when tokenStr is a valid, non-expired session token
+// (parseSessionJWT). version 0 means no password change is stored yet, and any
+// valid token is accepted. A later version requires the token's pwd claim to
+// equal it.
+func verifyJWT(tokenStr string, key []byte, version int64) bool {
+	claims, ok := parseSessionJWT(tokenStr, key)
+	if !ok {
 		return false
 	}
 	if version > 0 && claims.Pwd != version {
@@ -245,16 +276,10 @@ func (s *Server) applyPasswordVersion(n int64) {
 }
 
 // jwtSubject returns the subject of tokenStr when it is a valid, non-expired
-// HS256 token, and "" otherwise.
+// session token (parseSessionJWT), and "" otherwise.
 func jwtSubject(tokenStr string, key []byte) string {
-	var claims jwt.RegisteredClaims
-	t, err := jwt.ParseWithClaims(tokenStr, &claims, func(t *jwt.Token) (any, error) {
-		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("unexpected signing method")
-		}
-		return key, nil
-	})
-	if err != nil || !t.Valid {
+	claims, ok := parseSessionJWT(tokenStr, key)
+	if !ok {
 		return ""
 	}
 	return claims.Subject
@@ -270,24 +295,80 @@ func (s *Server) approver(r *http.Request) string {
 	return jwtSubject(tok, s.jwtKey)
 }
 
-// extractToken reads the JWT from Authorization: Bearer header,
-// artex_token cookie, or ?token= query param (for SSE connections).
+// extractToken reads the JWT from Authorization: Bearer only. URLs must never
+// carry reusable session credentials, including for SSE. A cookie is never a
+// session either: the browser attaches cookies to requests a foreign page makes,
+// while a bearer token is put there by the caller. The console sends the bearer
+// header on every API call; its artex_token cookie only tells the Next.js
+// route guard (web/src/proxy.ts) that a login happened.
 func extractToken(r *http.Request) string {
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 		return strings.TrimPrefix(h, "Bearer ")
 	}
-	if c, err := r.Cookie("artex_token"); err == nil && c.Value != "" {
-		return c.Value
+	return ""
+}
+
+// originMatchesRequest checks strictly whether the Origin header matches the
+// request's scheme and host:port, without trusting Sec-Fetch-Site. Used by
+// cors() before echoing Access-Control-Allow-Origin so a non-browser caller or
+// proxy cannot trigger reflection of an arbitrary Origin via Sec-Fetch-Site.
+func originMatchesRequest(r *http.Request) bool {
+	o, err := url.Parse(r.Header.Get("Origin"))
+	if err != nil || o.Host == "" {
+		return false
 	}
-	return r.URL.Query().Get("token")
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	return strings.EqualFold(o.Scheme, scheme) && hostWithPort(o.Host, scheme) == hostWithPort(r.Host, scheme)
+}
+
+// hostWithPort returns host in lower case with its port, the scheme's default
+// when host names none.
+func hostWithPort(host, scheme string) string {
+	u := url.URL{Host: host}
+	port := u.Port()
+	if port == "" {
+		port = "80"
+		if scheme == "https" {
+			port = "443"
+		}
+	}
+	return strings.ToLower(u.Hostname()) + ":" + port
+}
+
+// loopbackOrigin reports whether the Origin and the request target are both
+// loopback names, on any port. `next dev` serves the console on :3000 and opens
+// the live streams directly against the Go backend on :8787, which is a
+// cross-origin request that the strict same-origin policy refuses. Only cors()
+// uses this.
+func loopbackOrigin(r *http.Request) bool {
+	o, err := url.Parse(r.Header.Get("Origin"))
+	if err != nil || o.Host == "" {
+		return false
+	}
+	target := url.URL{Host: r.Host}
+	return isLoopbackHost(o.Hostname()) && isLoopbackHost(target.Hostname())
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(host, "."))
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
 }
 
 // requireAuth wraps h with JWT validation.
-// /api/auth/* and /api/health are exempt.
+// /api/auth/*, /api/health and /api/ready are exempt. The session is only ever
+// the bearer token (extractToken), so a foreign page cannot act with the
+// operator's session through a cookie the browser attaches on its own.
 func (s *Server) requireAuth(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
-		if strings.HasPrefix(p, "/api/auth/") || p == "/api/health" {
+		if strings.HasPrefix(p, "/api/auth/") || p == "/api/health" || p == "/api/ready" {
 			h.ServeHTTP(w, r)
 			return
 		}
@@ -321,9 +402,15 @@ func (s *Server) authStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"initialized": hash != ""})
 }
 
+// setupTokenOut is where the setup token is printed: the stderr of the process.
+// It is a variable so that tests can capture it.
+var setupTokenOut io.Writer = os.Stderr
+
 // initSetupToken generates the one-time setup token when no admin password is set
-// and writes it to the server log. Without it, anyone who can reach the port
+// and prints it on the server console. Without it, anyone who can reach the port
 // before the operator could claim the instance through POST /api/auth/init.
+// The token goes to stderr directly, not through the standard logger: the log
+// sink keeps every line for /api/logs and persists it.
 func (s *Server) initSetupToken() {
 	if s.m == nil || s.m.pg == nil {
 		return
@@ -356,7 +443,8 @@ func (s *Server) initSetupToken() {
 	s.setupMu.Lock()
 	s.setupToken = token
 	s.setupMu.Unlock()
-	log.Printf("[auth] no admin password is set. Setup token for the /setup page: %s", token)
+	fmt.Fprintln(setupTokenOut, time.Now().Format("2006/01/02 15:04:05"), "[auth] no admin password is set. Setup token for the /setup page:", token)
+	log.Printf("[auth] no admin password is set. The setup token for the /setup page was printed on the server console (stderr); it is not kept in this log")
 }
 
 // loadPasswordVersion reads auth.password_version. A missing key leaves the
@@ -513,7 +601,10 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.OldPassword)); err != nil {
-		writeErr(w, 401, "Current password is wrong")
+		// 403, not 401: the frontend treats any 401 as an expired session and
+		// redirects to /login. A wrong current password is a failed re-check on
+		// a valid session, like authInit's bad setup token.
+		writeErr(w, 403, "Current password is wrong")
 		return
 	}
 	newHash, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)

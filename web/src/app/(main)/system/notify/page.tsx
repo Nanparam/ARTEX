@@ -15,8 +15,10 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
+import { useQueryState } from "@/hooks/use-query-state";
+import { t } from "@/i18n";
 import { api } from "@/lib/api";
-import type { NotificationChannel, NotificationFilter, NotificationMeta } from "@/lib/types";
+import type { NotificationChannel, NotificationFilter } from "@/lib/types";
 
 import {
   CHANNEL_FIELDS,
@@ -31,6 +33,7 @@ import {
 import { ConfigField, FilterSummary } from "./_components/channel-form";
 import { DeliveryList } from "./_components/delivery-list";
 import { formatBacklog, StatTile } from "./_components/stat-tile";
+import { initNotifyPageState, notifyPageReducer } from "./_state/notify-page.reducer";
 
 // Upper bounds of the two message render limits. They mirror the backend, which answers 400 outside [0, max].
 const SUMMARY_LIMIT_MAX = 4000;
@@ -49,84 +52,59 @@ function limitInvalid(raw: string, max: number): boolean {
 // _components/channel-form.tsx, and the delivery log in _components/delivery-list.tsx —
 // they are split out because each stays readable on its own, whereas crammed into one file this page neared 1100 lines.
 export default function NotifyPage() {
-  const [meta, setMeta] = React.useState<NotificationMeta | null>(null);
-  const [channels, setChannels] = React.useState<NotificationChannel[]>([]);
-  const [tab, setTab] = React.useState<"channels" | "deliveries">("channels");
+  const [state, dispatch] = React.useReducer(notifyPageReducer, emptyForm("dingtalk"), initNotifyPageState);
+  const { meta, channels } = state;
+  const [tab, setTab] = useQueryState("tab", "channels", ["channels", "deliveries"]);
 
-  const [open, setOpen] = React.useState(false);
-  const [editing, setEditing] = React.useState<NotificationChannel | null>(null);
-  const [form, setForm] = React.useState<ChannelForm>(emptyForm("dingtalk"));
-  const [saving, setSaving] = React.useState(false);
-  const [testing, setTesting] = React.useState(false);
+  const { open, editing, form } = state.editor;
+  const saving = state.requests.save.pending;
+  const testing = state.requests.test.pending;
 
-  const [globalSaving, setGlobalSaving] = React.useState(false);
-  const [baseURL, setBaseURL] = React.useState("");
-  const [digestMin, setDigestMin] = React.useState("");
-  const [summaryMax, setSummaryMax] = React.useState("");
-  const [assetsMax, setAssetsMax] = React.useState("");
+  const globalSaving = state.requests.globalSave.pending;
+  const { baseURL, digestMin, summaryMax, assetsMax } = state.globals;
 
   const load = React.useCallback(() => {
     api
       .notifyMeta()
-      .then((m) => {
-        setMeta(m);
-        setBaseURL(m.public_base_url);
-        setDigestMin(m.digest_interval_min);
-      })
-      .catch((e) => toast.error("Failed to load notification settings: " + (e as Error).message));
+      .then((m) => dispatch({ type: "metaLoaded", meta: m }))
+      .catch((e) => toast.error(t("Failed to load notification settings: {error}", { error: (e as Error).message })));
     // The two render limits are not part of /notify/meta; they are only exposed through /api/settings.
     api
       .settings()
-      .then((s) => {
-        setSummaryMax(String(s.notify_summary_max_runes ?? ""));
-        setAssetsMax(String(s.notify_assets_max_shown ?? ""));
-      })
-      .catch((e) => toast.error(`Failed to load message limits: ${(e as Error).message}`));
+      .then((s) =>
+        dispatch({
+          type: "globalsChanged",
+          patch: {
+            summaryMax: String(s.notify_summary_max_runes ?? ""),
+            assetsMax: String(s.notify_assets_max_shown ?? ""),
+          },
+        }),
+      )
+      .catch((e) => toast.error(t("Failed to load message limits: {error}", { error: (e as Error).message })));
     // Channel-list load failures must be reported: failing silently would render as "no channels at all",
     // and users would think their config was lost — scarier than a straight-up error.
     api
       .notifyChannels()
-      .then(setChannels)
-      .catch((e) => toast.error("Failed to load channels: " + (e as Error).message));
+      .then((channels) => dispatch({ type: "channelsLoaded", channels }))
+      .catch((e) => toast.error(t("Failed to load channels: {error}", { error: (e as Error).message })));
   }, []);
   React.useEffect(() => {
     load();
   }, [load]);
 
   function setF(patch: Partial<ChannelForm>) {
-    setForm((f) => ({ ...f, ...patch }));
+    dispatch({ type: "formFieldChanged", patch });
   }
   function setCfg(key: string, value: unknown) {
-    setForm((f) => ({ ...f, config: { ...f.config, [key]: value } }));
+    dispatch({ type: "formConfigChanged", key, value });
   }
 
   function openAdd() {
-    setEditing(null);
-    setForm(emptyForm(meta?.kinds[0]?.kind ?? "dingtalk"));
-    setOpen(true);
+    dispatch({ type: "newChannelOpened", form: emptyForm(meta?.kinds[0]?.kind ?? "dingtalk") });
   }
 
   function openEdit(ch: NotificationChannel) {
-    setEditing(ch);
-    // filter is a Go struct on the backend and always serializes as an object (never null), so no fallback is needed.
-    const f = ch.filter;
-    setForm({
-      name: ch.name,
-      kind: ch.kind,
-      mode: ch.mode,
-      enabled: ch.enabled,
-      ratePerMin: String(ch.rate_per_min),
-      // Credentials in the backend-echoed config are masked values; put them into the form as-is and send them back as-is on submit,
-      // which tells the backend to keep the stored values.
-      config: { ...ch.config },
-      minSeverity: f.min_severity ?? "",
-      includeText: (f.vulnclass_include ?? []).join("\n"),
-      excludeText: (f.vulnclass_exclude ?? []).join("\n"),
-      taskIDsText: (f.task_ids ?? []).join(","),
-      assetIDsText: (f.asset_ids ?? []).join(","),
-      onStatusChange: f.on_status_change ?? false,
-    });
-    setOpen(true);
+    dispatch({ type: "editChannelOpened", channel: ch });
   }
 
   // buildConfig turns form state into the channel config.
@@ -187,10 +165,10 @@ export default function NotifyPage() {
 
   async function saveForm() {
     if (!form.name.trim()) {
-      toast.error("Please fill in a channel name");
+      toast.error(t("Please fill in a channel name"));
       return;
     }
-    setSaving(true);
+    dispatch({ type: "request/started", key: "save" });
     try {
       const payload = {
         name: form.name.trim(),
@@ -203,43 +181,43 @@ export default function NotifyPage() {
       };
       if (editing) {
         await api.notifyUpdateChannel(editing.id, payload);
-        toast.success("Saved");
-        setOpen(false);
+        toast.success(t("Saved"));
+        dispatch({ type: "editorOpenChanged", open: false });
       } else {
         await api.notifyCreateChannel(payload);
-        toast.success("Channel added");
-        setOpen(false);
+        toast.success(t("Channel added"));
+        dispatch({ type: "editorOpenChanged", open: false });
       }
       load();
     } catch (e) {
-      toast.error("Save failed: " + (e as Error).message);
+      toast.error(t("Save failed: {error}", { error: (e as Error).message }));
     } finally {
-      setSaving(false);
+      dispatch({ type: "request/finished", key: "save" });
     }
   }
 
   async function testChannel() {
     if (!editing) return;
-    setTesting(true);
+    dispatch({ type: "request/started", key: "test" });
     try {
       const r = await api.notifyTestChannel(editing.id);
-      toast.success(`Test message sent (${r.latency_ms} ms); check the group to confirm`);
+      toast.success(t("Test message sent ({ms} ms); check the group to confirm", { ms: r.latency_ms }));
     } catch (e) {
       // The backend relays the raw error returned by the channel verbatim — the only clue for debugging the config — so show it as-is.
-      toast.error("Test failed: " + (e as Error).message, { duration: 12000 });
+      toast.error(t("Test failed: {error}", { error: (e as Error).message }), { duration: 12000 });
     } finally {
-      setTesting(false);
+      dispatch({ type: "request/finished", key: "test" });
     }
   }
 
   async function removeChannel(ch: NotificationChannel) {
     try {
       await api.notifyDeleteChannel(ch.id);
-      toast.success(`Deleted: ${ch.name}`);
-      setOpen(false);
+      toast.success(t("Deleted: {name}", { name: ch.name }));
+      dispatch({ type: "editorOpenChanged", open: false });
       load();
     } catch (e) {
-      toast.error("Delete failed: " + (e as Error).message);
+      toast.error(t("Delete failed: {error}", { error: (e as Error).message }));
     }
   }
 
@@ -248,20 +226,20 @@ export default function NotifyPage() {
       await api.notifyUpdateChannel(ch.id, { enabled: !ch.enabled });
       load();
     } catch (e) {
-      toast.error("Operation failed: " + (e as Error).message);
+      toast.error(t("Operation failed: {error}", { error: (e as Error).message }));
     }
   }
 
   async function toggleGlobal(on: boolean) {
-    setGlobalSaving(true);
+    dispatch({ type: "request/started", key: "globalSave" });
     try {
       await api.setSettings({ notify_enabled: on });
-      setMeta((m) => (m ? { ...m, enabled: on } : m));
-      toast.success(on ? "Push enabled" : "Push paused");
+      dispatch({ type: "pushToggled", enabled: on });
+      toast.success(on ? t("Push enabled") : t("Push paused"));
     } catch (e) {
-      toast.error("Operation failed: " + (e as Error).message);
+      toast.error(t("Operation failed: {error}", { error: (e as Error).message }));
     } finally {
-      setGlobalSaving(false);
+      dispatch({ type: "request/finished", key: "globalSave" });
     }
   }
 
@@ -269,14 +247,14 @@ export default function NotifyPage() {
     // Checked before anything is sent: the backend applies the fields of one PUT in order,
     // so a 400 on a limit would leave the URL and digest interval already saved.
     if (limitInvalid(summaryMax, SUMMARY_LIMIT_MAX)) {
-      toast.error(`Summary length must be a whole number between 0 and ${SUMMARY_LIMIT_MAX}`);
+      toast.error(t("Summary length must be a whole number between 0 and {max}", { max: SUMMARY_LIMIT_MAX }));
       return;
     }
     if (limitInvalid(assetsMax, ASSETS_LIMIT_MAX)) {
-      toast.error(`Assets listed must be a whole number between 0 and ${ASSETS_LIMIT_MAX}`);
+      toast.error(t("Assets listed must be a whole number between 0 and {max}", { max: ASSETS_LIMIT_MAX }));
       return;
     }
-    setGlobalSaving(true);
+    dispatch({ type: "request/started", key: "globalSave" });
     try {
       const patch: Record<string, unknown> = { notify_public_base_url: baseURL.trim() };
       const n = Number(digestMin);
@@ -284,12 +262,12 @@ export default function NotifyPage() {
       if (summaryMax.trim() !== "") patch.notify_summary_max_runes = Number(summaryMax);
       if (assetsMax.trim() !== "") patch.notify_assets_max_shown = Number(assetsMax);
       await api.setSettings(patch);
-      toast.success("Saved");
+      toast.success(t("Saved"));
       load();
     } catch (e) {
-      toast.error("Save failed: " + (e as Error).message);
+      toast.error(t("Save failed: {error}", { error: (e as Error).message }));
     } finally {
-      setGlobalSaving(false);
+      dispatch({ type: "request/finished", key: "globalSave" });
     }
   }
 
@@ -301,21 +279,23 @@ export default function NotifyPage() {
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
       <div className="flex items-start justify-between gap-4">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight">Notifications</h1>
+          <h1 className="text-xl font-semibold tracking-tight">{t("Notifications")}</h1>
           <p className="text-muted-foreground text-sm">
-            Push findings to DingTalk / Feishu / WeCom and other channels · each channel has its own delivery timing and filter rules
+            {t(
+              "Push findings to DingTalk / Feishu / WeCom and other channels · each channel has its own delivery timing and filter rules",
+            )}
           </p>
         </div>
         {meta && (
           // A div, not a label: the Switch carries its own aria-label, and wrapping it in a label
           // would associate it with no native control while making the text look like it should toggle.
           <div className="flex shrink-0 items-center gap-2 text-sm">
-            <span className="text-muted-foreground">Master switch</span>
+            <span className="text-muted-foreground">{t("Master switch")}</span>
             <Switch
               checked={meta.enabled}
               disabled={globalSaving}
               onCheckedChange={toggleGlobal}
-              aria-label="Push master switch"
+              aria-label={t("Push master switch")}
             />
           </div>
         )}
@@ -323,15 +303,23 @@ export default function NotifyPage() {
 
       {meta && (
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
-          <StatTile label="Channels" value={`${meta.stats.channels_on} / ${meta.stats.channels}`} hint="On / total" />
-          <StatTile label="Sent today" value={String(meta.stats.sent_today)} />
-          <StatTile label="Pending" value={String(meta.stats.pending)} />
-          <StatTile label="Failed" value={String(meta.stats.failed)} tone={meta.stats.failed > 0 ? "red" : undefined} />
           <StatTile
-            label="Oldest backlog"
+            label={t("Channels")}
+            value={`${meta.stats.channels_on} / ${meta.stats.channels}`}
+            hint={t("On / total")}
+          />
+          <StatTile label={t("Sent today")} value={String(meta.stats.sent_today)} />
+          <StatTile label={t("Pending")} value={String(meta.stats.pending)} />
+          <StatTile
+            label={t("Failed")}
+            value={String(meta.stats.failed)}
+            tone={meta.stats.failed > 0 ? "red" : undefined}
+          />
+          <StatTile
+            label={t("Oldest backlog")}
             value={formatBacklog(meta.stats.backlog_age_ms)}
             // Backlog age is far more useful than backlog count: 3 backlogged items could mean 3 seconds or 3 hours.
-            hint={meta.stats.backlog_age_ms > 5 * 60_000 ? "Push may be stuck" : undefined}
+            hint={meta.stats.backlog_age_ms > 5 * 60_000 ? t("Push may be stuck") : undefined}
             tone={meta.stats.backlog_age_ms > 5 * 60_000 ? "red" : undefined}
           />
         </div>
@@ -339,21 +327,23 @@ export default function NotifyPage() {
 
       <Card className="gap-3">
         <CardHeader>
-          <CardTitle className="text-base">Global settings</CardTitle>
+          <CardTitle className="text-base">{t("Global settings")}</CardTitle>
         </CardHeader>
         <CardContent className="grid gap-4 sm:grid-cols-2">
           <div className="grid gap-2">
-            <Label htmlFor="n-base">Link-back URL</Label>
+            <Label htmlFor="n-base">{t("Link-back URL")}</Label>
             <Input
               id="n-base"
               placeholder="https://artex.example.com"
               value={baseURL}
-              onChange={(e) => setBaseURL(e.target.value)}
+              onChange={(e) => dispatch({ type: "globalsChanged", patch: { baseURL: e.target.value } })}
             />
-            <p className="text-muted-foreground text-xs">The address the "View details" button in messages points to. Leave empty to omit the button.</p>
+            <p className="text-muted-foreground text-xs">
+              {t('The address the "View details" button in messages points to. Leave empty to omit the button.')}
+            </p>
           </div>
           <div className="grid gap-2">
-            <Label htmlFor="n-digest">Digest interval (minutes)</Label>
+            <Label htmlFor="n-digest">{t("Digest interval (minutes)")}</Label>
             <Input
               id="n-digest"
               type="number"
@@ -361,12 +351,12 @@ export default function NotifyPage() {
               max={1440}
               placeholder="30"
               value={digestMin}
-              onChange={(e) => setDigestMin(e.target.value)}
+              onChange={(e) => dispatch({ type: "globalsChanged", patch: { digestMin: e.target.value } })}
             />
-            <p className="text-muted-foreground text-xs">Only applies to channels in "digest" mode.</p>
+            <p className="text-muted-foreground text-xs">{t('Only applies to channels in "digest" mode.')}</p>
           </div>
           <div className="grid gap-2">
-            <Label htmlFor="n-summary-max">Summary length (characters)</Label>
+            <Label htmlFor="n-summary-max">{t("Summary length (characters)")}</Label>
             <Input
               id="n-summary-max"
               type="number"
@@ -375,15 +365,15 @@ export default function NotifyPage() {
               step={1}
               placeholder="120"
               value={summaryMax}
-              onChange={(e) => setSummaryMax(e.target.value)}
+              onChange={(e) => dispatch({ type: "globalsChanged", patch: { summaryMax: e.target.value } })}
               aria-invalid={limitInvalid(summaryMax, SUMMARY_LIMIT_MAX)}
             />
             <p className="text-muted-foreground text-xs">
-              Longest finding summary shown in a message, 0–{SUMMARY_LIMIT_MAX}. 0 = no truncation.
+              {t("Longest finding summary shown in a message, 0–{max}. 0 = no truncation.", { max: SUMMARY_LIMIT_MAX })}
             </p>
           </div>
           <div className="grid gap-2">
-            <Label htmlFor="n-assets-max">Assets listed per finding</Label>
+            <Label htmlFor="n-assets-max">{t("Assets listed per finding")}</Label>
             <Input
               id="n-assets-max"
               type="number"
@@ -392,25 +382,27 @@ export default function NotifyPage() {
               step={1}
               placeholder="3"
               value={assetsMax}
-              onChange={(e) => setAssetsMax(e.target.value)}
+              onChange={(e) => dispatch({ type: "globalsChanged", patch: { assetsMax: e.target.value } })}
               aria-invalid={limitInvalid(assetsMax, ASSETS_LIMIT_MAX)}
             />
             <p className="text-muted-foreground text-xs">
-              Most asset names listed for a finding, 0–{ASSETS_LIMIT_MAX}. 0 = no truncation (all assets listed).
+              {t("Most asset names listed for a finding, 0–{max}. 0 = no truncation (all assets listed).", {
+                max: ASSETS_LIMIT_MAX,
+              })}
             </p>
           </div>
           <div className="sm:col-span-2">
             <Button onClick={saveGlobal} disabled={globalSaving}>
-              Save global settings
+              {t("Save global settings")}
             </Button>
           </div>
         </CardContent>
       </Card>
 
-      <Tabs value={tab} onValueChange={(v) => setTab(v as "channels" | "deliveries")} className="flex flex-col gap-4">
+      <Tabs value={tab} onValueChange={setTab} className="flex flex-col gap-4">
         <TabsList>
-          <TabsTrigger value="channels">Channels</TabsTrigger>
-          <TabsTrigger value="deliveries">Delivery log</TabsTrigger>
+          <TabsTrigger value="channels">{t("Channels")}</TabsTrigger>
+          <TabsTrigger value="deliveries">{t("Delivery log")}</TabsTrigger>
         </TabsList>
 
         <TabsContent value="channels">
@@ -421,7 +413,7 @@ export default function NotifyPage() {
               className="text-foreground/70 border-foreground/70 hover:bg-muted/60 hover:shadow-sm flex min-h-[130px] flex-col items-center justify-center gap-2 rounded-xl border border-dashed transition"
             >
               <PlusIcon className="size-6" />
-              <span className="text-sm">Add channel</span>
+              <span className="text-sm">{t("Add channel")}</span>
             </button>
 
             {channels.map((ch) => (
@@ -443,12 +435,12 @@ export default function NotifyPage() {
                         checked={ch.enabled}
                         onCheckedChange={() => toggleEnabled(ch)}
                         onClick={(e) => e.stopPropagation()}
-                        aria-label="Enable"
+                        aria-label={t("Enable")}
                       />
                       <Button
                         size="icon"
                         variant="outline"
-                        aria-label="Delete"
+                        aria-label={t("Delete")}
                         onClick={(e) => {
                           e.stopPropagation();
                           // void explicitly discards the Promise: removeChannel catches and toasts on its own,
@@ -464,8 +456,8 @@ export default function NotifyPage() {
                 <CardContent className="grid gap-3">
                   <div className="flex flex-wrap items-center gap-2">
                     <Badge variant="outline">{KIND_LABEL[ch.kind] ?? ch.kind}</Badge>
-                    <Badge variant="outline">{ch.mode === "digest" ? "Digest" : "Realtime"}</Badge>
-                    {!ch.enabled && <Badge variant="outline">Disabled</Badge>}
+                    <Badge variant="outline">{ch.mode === "digest" ? t("Digest") : t("Realtime")}</Badge>
+                    {!ch.enabled && <Badge variant="outline">{t("Disabled")}</Badge>}
                   </div>
                   <FilterSummary filter={ch.filter} />
                 </CardContent>
@@ -479,20 +471,21 @@ export default function NotifyPage() {
         </TabsContent>
       </Tabs>
 
-      <Sheet open={open} onOpenChange={setOpen}>
+      <Sheet open={open} onOpenChange={(next) => dispatch({ type: "editorOpenChanged", open: next })}>
         <SheetContent side="right" className="w-full data-[side=right]:sm:max-w-lg">
           <SheetHeader>
-            <SheetTitle>{editing ? editing.name : "Add notification channel"}</SheetTitle>
+            <SheetTitle>{editing ? editing.name : t("Add notification channel")}</SheetTitle>
             <SheetDescription>
               {KIND_LABEL[form.kind] ?? form.kind}
-              {defaultRate > 0 ? ` · default rate limit ${defaultRate}/min` : " · no rate limit"}
+              {" · "}
+              {defaultRate > 0 ? t("default rate limit {rate}/min", { rate: defaultRate }) : t("no rate limit")}
             </SheetDescription>
           </SheetHeader>
 
           <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4">
             <div className="grid gap-4 py-4">
               <div className="grid gap-2">
-                <Label>Channel type</Label>
+                <Label>{t("Channel type")}</Label>
                 <Select
                   value={form.kind}
                   onValueChange={(v) => {
@@ -514,16 +507,18 @@ export default function NotifyPage() {
                 </Select>
                 {editing && (
                   <p className="text-muted-foreground text-xs">
-                    The channel type cannot be changed — a different type means a different set of credentials; create a new channel instead.
+                    {t(
+                      "The channel type cannot be changed — a different type means a different set of credentials; create a new channel instead.",
+                    )}
                   </p>
                 )}
               </div>
 
               <div className="grid gap-2">
-                <Label htmlFor="n-name">Channel name</Label>
+                <Label htmlFor="n-name">{t("Channel name")}</Label>
                 <Input
                   id="n-name"
-                  placeholder="Incident response group / Daily broadcast group"
+                  placeholder={t("Incident response group / Daily broadcast group")}
                   value={form.name}
                   onChange={(e) => setF({ name: e.target.value })}
                 />
@@ -531,7 +526,9 @@ export default function NotifyPage() {
 
               {fields.length === 0 ? (
                 <p className="text-muted-foreground text-sm">
-                  The form for this channel type is not defined yet (the frontend is missing a CHANNEL_FIELDS entry); add it and retry.
+                  {t(
+                    "The form for this channel type is not defined yet (the frontend is missing a CHANNEL_FIELDS entry); add it and retry.",
+                  )}
                 </p>
               ) : (
                 fields.map((d) => (
@@ -546,41 +543,45 @@ export default function NotifyPage() {
               )}
 
               <div className="grid gap-2">
-                <Label>Delivery timing</Label>
+                <Label>{t("Delivery timing")}</Label>
                 <Select value={form.mode} onValueChange={(v) => setF({ mode: v as "realtime" | "digest" })}>
                   <SelectTrigger>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="realtime">Realtime · one message per finding</SelectItem>
-                    <SelectItem value="digest">Digest · merged into one message per interval</SelectItem>
+                    <SelectItem value="realtime">{t("Realtime · one message per finding")}</SelectItem>
+                    <SelectItem value="digest">{t("Digest · merged into one message per interval")}</SelectItem>
                   </SelectContent>
                 </Select>
                 <p className="text-muted-foreground text-xs">
-                  For "realtime for High, digest for the rest", create two channels: one realtime with a High threshold, one digest with no severity limit.
+                  {t(
+                    'For "realtime for High, digest for the rest", create two channels: one realtime with a High threshold, one digest with no severity limit.',
+                  )}
                 </p>
               </div>
 
               <div className="grid gap-2">
-                <Label htmlFor="n-rate">Rate limit (messages/min)</Label>
+                <Label htmlFor="n-rate">{t("Rate limit (messages/min)")}</Label>
                 <Input
                   id="n-rate"
                   type="number"
                   min={0}
-                  placeholder={defaultRate > 0 ? String(defaultRate) : "0 = unlimited"}
+                  placeholder={defaultRate > 0 ? String(defaultRate) : t("0 = unlimited")}
                   value={form.ratePerMin}
                   onChange={(e) => setF({ ratePerMin: e.target.value })}
                 />
                 <p className="text-muted-foreground text-xs">
-                  Leave empty to use the channel default; 0 means no limit. Going over the limit never drops messages, only delays them.
+                  {t(
+                    "Leave empty to use the channel default; 0 means no limit. Going over the limit never drops messages, only delays them.",
+                  )}
                 </p>
               </div>
 
               <div className="border-t pt-4">
-                <p className="mb-3 text-sm font-medium">Filter rules (empty = no filtering)</p>
+                <p className="mb-3 text-sm font-medium">{t("Filter rules (empty = no filtering)")}</p>
                 <div className="grid gap-4">
                   <div className="grid gap-2">
-                    <Label>Minimum severity</Label>
+                    <Label>{t("Minimum severity")}</Label>
                     <Select
                       value={form.minSeverity || "all"}
                       onValueChange={(v) => setF({ minSeverity: v === "all" ? "" : v })}
@@ -598,7 +599,7 @@ export default function NotifyPage() {
                     </Select>
                   </div>
                   <div className="grid gap-2">
-                    <Label htmlFor="n-inc">Only these vulnerability types</Label>
+                    <Label htmlFor="n-inc">{t("Only these vulnerability types")}</Label>
                     <Textarea
                       id="n-inc"
                       placeholder={"SQL injection\ncommand execution"}
@@ -606,21 +607,23 @@ export default function NotifyPage() {
                       onChange={(e) => setF({ includeText: e.target.value })}
                     />
                     <p className="text-muted-foreground text-xs">
-                      One keyword per line, matched case-insensitively as a substring. Leave empty for all types.
+                      {t("One keyword per line, matched case-insensitively as a substring. Leave empty for all types.")}
                     </p>
                   </div>
                   <div className="grid gap-2">
-                    <Label htmlFor="n-exc">Exclude these vulnerability types</Label>
+                    <Label htmlFor="n-exc">{t("Exclude these vulnerability types")}</Label>
                     <Textarea
                       id="n-exc"
                       placeholder={"Information disclosure"}
                       value={form.excludeText}
                       onChange={(e) => setF({ excludeText: e.target.value })}
                     />
-                    <p className="text-muted-foreground text-xs">Exclusion beats inclusion: an item matching both is excluded.</p>
+                    <p className="text-muted-foreground text-xs">
+                      {t("Exclusion beats inclusion: an item matching both is excluded.")}
+                    </p>
                   </div>
                   <div className="grid gap-2">
-                    <Label htmlFor="n-tasks">Restrict to task IDs</Label>
+                    <Label htmlFor="n-tasks">{t("Restrict to task IDs")}</Label>
                     <Input
                       id="n-tasks"
                       placeholder="1, 2, 3"
@@ -629,39 +632,41 @@ export default function NotifyPage() {
                     />
                   </div>
                   <div className="grid gap-2">
-                    <Label htmlFor="n-assets">Restrict to asset IDs</Label>
+                    <Label htmlFor="n-assets">{t("Restrict to asset IDs")}</Label>
                     <Input
                       id="n-assets"
                       placeholder="10, 11"
                       value={form.assetIDsText}
                       onChange={(e) => setF({ assetIDsText: e.target.value })}
                     />
-                    <p className="text-muted-foreground text-xs">Empty task/asset = no restriction; when filled, the finding must intersect them.</p>
+                    <p className="text-muted-foreground text-xs">
+                      {t("Empty task/asset = no restriction; when filled, the finding must intersect them.")}
+                    </p>
                   </div>
                   <div className="flex items-center gap-2 text-sm">
                     <Switch
                       checked={form.onStatusChange}
                       onCheckedChange={(v) => setF({ onStatusChange: v })}
-                      aria-label="Include status changes"
+                      aria-label={t("Include status changes")}
                     />
-                    Also push when a finding's status changes (realtime mode only)
+                    {t("Also push when a finding's status changes (realtime mode only)")}
                   </div>
                 </div>
               </div>
 
               <div className="flex items-center gap-2 text-sm">
-                <Switch checked={form.enabled} onCheckedChange={(v) => setF({ enabled: v })} aria-label="Enable" />
-                Enable this channel
+                <Switch checked={form.enabled} onCheckedChange={(v) => setF({ enabled: v })} aria-label={t("Enable")} />
+                {t("Enable this channel")}
               </div>
             </div>
 
             <div className="flex gap-2 pt-2 pb-6">
               <Button onClick={saveForm} disabled={saving}>
-                {editing ? "Save" : "Add"}
+                {editing ? t("Save") : t("Add")}
               </Button>
               {editing && (
                 <Button variant="outline" onClick={testChannel} disabled={testing}>
-                  <SendIcon /> Send test message
+                  <SendIcon /> {t("Send test message")}
                 </Button>
               )}
             </div>

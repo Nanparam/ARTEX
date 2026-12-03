@@ -3,12 +3,15 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -17,11 +20,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/notify"
+	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -191,6 +197,15 @@ func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
 	tc := &actool.ToolContext{WorkingDir: s.m.dir} // run in the project dir, like a real call
+	// The agent hook never sees this call: the rules that guard a worker's
+	// command, script or request are evaluated here, on the text the endpoint is
+	// about to run, and a matched deny or ask refuses it.
+	if field, text := testToolRendered(req.Kind, req.Exec, params); field != "" {
+		if msg, blocked := s.gateTestTool(ctx, req.Key, field, text); blocked {
+			writeJSON(w, 200, map[string]any{"output": msg, "is_error": true})
+			return
+		}
+	}
 	var res actool.Result
 	switch req.Kind {
 	case "command":
@@ -207,6 +222,69 @@ func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"output": res.Flatten(), "is_error": res.IsError})
+}
+
+// testToolRendered returns the input field and the exact text the test endpoint
+// will run for an exec spec: the rendered command, the script's code, or the
+// rendered URL. The field matches the one the agent's tool input uses, so a
+// rule written against a tool_input key reads the same text here.
+func testToolRendered(kind string, execRaw json.RawMessage, params map[string]any) (field, text string) {
+	switch kind {
+	case "command":
+		var spec commandExec
+		_ = json.Unmarshal(execRaw, &spec)
+		return "command", renderTemplate(spec.Command, params, shellQuote)
+	case "script":
+		var spec scriptExec
+		_ = json.Unmarshal(execRaw, &spec)
+		return "code", spec.Code
+	case "http":
+		var spec httpExec
+		_ = json.Unmarshal(execRaw, &spec)
+		return "url", renderTemplate(spec.URL, params, identity)
+	}
+	return "", ""
+}
+
+// gateTestTool evaluates the intercept rules on what the test endpoint is about
+// to run, before it dispatches. The panel is an operator action, but the call
+// runs the same command, script or request a worker would: a deny or ask rule
+// that stops the worker must stop the test too, and the decision is written to
+// the intercept audit. The test has no conversation or task, so an ask opens a
+// background pending row (conv id 0), as a worker call does; without an
+// approval the call is refused.
+func (s *Server) gateTestTool(ctx context.Context, toolName, field, text string) (string, bool) {
+	if s.m == nil || s.m.interceptor == nil {
+		return "", false
+	}
+	if toolName == "" {
+		toolName = "test"
+	}
+	input, _ := json.Marshal(map[string]string{field: text})
+	ic := s.m.interceptor
+	ctx = intercept.WithCall(ctx, toolName, input)
+	// Built-in deny rules decide first, as on the agent path; the rest of the
+	// rule set follows. An unreadable store answers deny, and the call refuses.
+	dec, matched := ic.MatchBuiltin(toolName, input)
+	if !matched {
+		dec, matched = ic.Match(toolName, input)
+	}
+	if !matched {
+		return "", false
+	}
+	switch dec.Action {
+	case "deny":
+		ic.Log(ctx, intercept.ConvIDFromContext(ctx), dec, toolName, input, "denied")
+		return guard.BlockMessage(dec.Message), true
+	case "ask":
+		if !ic.HandleAsk(ctx, intercept.ConvIDFromContext(ctx), dec, toolName, input) {
+			return guard.BlockMessage("manual approval not granted (user rejected or approval timed out)"), true
+		}
+	case "allow":
+		// Record a rule-approved test call, as the agent path records a rule allow.
+		ic.Log(ctx, intercept.ConvIDFromContext(ctx), dec, toolName, input, "allowed")
+	}
+	return "", false
 }
 
 // ---------- Python interpreter (detect + persist + override) ----------
@@ -240,7 +318,7 @@ func (s *Server) seedPythonInterpreter() {
 	}
 	if p := detectPython(); p != "" {
 		_ = s.m.pg.SetSetting(settingPythonInterp, p)
-		log.Printf("[custom-tool] auto-detected python interpreter: %s", p)
+		slog.Info("[custom-tool] auto-detected python interpreter", "path", p)
 	}
 }
 
@@ -451,6 +529,9 @@ func (s *Server) runCommandTool(ctx context.Context, key string, execRaw json.Ra
 	if res := intercept.GateRenderedCommand(ctx, key, cmd, renderTemplate(spec.Command, params, identity)); res.Code != "" {
 		return actool.Errorf(guard.TargetBlockMessage(res)), nil
 	}
+	if err := intercept.CheckStatefulTool(ctx, key, nil, cmd, ""); err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
 	// Reuse the low-level run Bash also uses (via the Bash CoreTool.Call): it
 	// automatically inherits the safety floor/timeout/proxy env/output overflow. The tool is a peer of Bash sharing that low level, not routed through the Bash tool for the model to call.
 	bashIn, _ := json.Marshal(map[string]any{"command": cmd})
@@ -459,7 +540,36 @@ func (s *Server) runCommandTool(ctx context.Context, key string, execRaw json.Ra
 		ctx, cancel = context.WithTimeout(ctx, timeoutOr(spec.TimeoutMs, 120000))
 		defer cancel()
 	}
-	return actool.NewBash().Call(ctx, bashIn, tc)
+	var res actool.Result
+	var err error
+	if agent.SandboxRequired() {
+		workDir := ""
+		var env []string
+		if tc != nil {
+			workDir = tc.WorkingDir
+			env = tc.Env
+		}
+		sresp, serr := agent.ExecInSandbox(ctx, []string{"bash", "-c", cmd}, workDir, spec.TimeoutMs, env)
+		if serr != nil {
+			res = actool.Errorf(fmt.Sprintf("sandbox command tool failed (ARTEX_SANDBOX=required, no local fallback): %v", serr))
+		} else {
+			out := sresp.Stdout
+			if sresp.Stderr != "" {
+				out += "\n" + sresp.Stderr
+			}
+			if sresp.ExitCode != 0 || sresp.TimedOut {
+				res = actool.Errorf(fmt.Sprintf("%s\n\n[exit code %d]", actool.Capture(tc, out), sresp.ExitCode))
+			} else {
+				res = actool.Text(actool.Capture(tc, out))
+			}
+		}
+	} else {
+		res, err = actool.NewBash().Call(ctx, bashIn, tc)
+	}
+	if err == nil && !res.IsError {
+		intercept.RecordStatefulReadOnly(ctx, key, nil, cmd, "")
+	}
+	return res, err
 }
 
 // ---------- script (Python only): temp file + stdin JSON + env ----------
@@ -469,6 +579,13 @@ func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.Raw
 	_ = json.Unmarshal(execRaw, &spec)
 	if strings.TrimSpace(spec.Code) == "" {
 		return actool.Errorf("script code is empty"), nil
+	}
+	// The script's code can name a target (a URL or an IP literal in it); the hook
+	// read only the call's parameters. The target gate reads the script here, as
+	// the command tool's rendered command is read, and refuses a target the task
+	// has not approved before any of the script runs.
+	if res := intercept.GateRenderedCommand(ctx, key, spec.Code); res.Code != "" {
+		return actool.Errorf(guard.TargetBlockMessage(res)), nil
 	}
 	interp := s.pythonInterpreter()
 	if interp == "" {
@@ -482,19 +599,51 @@ func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.Raw
 		}
 		sessionEnv = tc.Env
 	}
-	body, err := execPython(ctx, interp, key, spec.Code, params, workDir, sessionEnv, timeoutOr(spec.TimeoutMs, 120000))
+	rawParams, _ := json.Marshal(params)
+	if err := intercept.CheckStatefulTool(ctx, key, rawParams, spec.Code, ""); err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	var body string
+	var err error
+	if agent.SandboxRequired() {
+		// Stage script code and params JSON as temporary workspace files (via os.OpenRoot
+		// to block symlink escape) so large scripts/params never hit argv E2BIG.
+		sresp, serr := execScriptInSandbox(ctx, key, spec.Code, rawParams, workDir, spec.TimeoutMs, sessionEnv)
+		if serr != nil {
+			err = fmt.Errorf("sandbox script tool failed (ARTEX_SANDBOX=required, no local fallback): %w", serr)
+		} else {
+			body = sresp.Stdout
+			if sresp.Stderr != "" {
+				body += "\n" + sresp.Stderr
+			}
+			if sresp.ExitCode != 0 || sresp.TimedOut {
+				err = fmt.Errorf("%s\n[exit code %d]", strings.TrimSpace(body), sresp.ExitCode)
+			}
+		}
+	} else {
+		body, err = execPython(ctx, interp, key, spec.Code, params, workDir, sessionEnv, timeoutOr(spec.TimeoutMs, 120000), s.execPriv)
+	}
 	if err != nil {
 		return actool.Errorf(err.Error()), nil
 	}
+	intercept.RecordStatefulReadOnly(ctx, key, rawParams, spec.Code, "")
 	return actool.Text(actool.Capture(tc, body)), nil
 }
 
 // execPython writes the code to a temp .py under workDir/.tools, runs it via interp
 // with the params JSON on stdin + scalar params mirrored to TOOL_<NAME> env, and
 // returns combined stdout+stderr (with a timeout/exit note). Standalone + testable.
-func execPython(ctx context.Context, interp, key, code string, params map[string]any, workDir string, sessionEnv []string, timeout time.Duration) (string, error) {
+// When agent processes run as the executor, the script goes to priv.ScriptDir
+// instead: the executor can write workDir, so it could make workDir/.tools a
+// symlink and have the server, which is root, create and chown a file through it.
+func execPython(ctx context.Context, interp, key, code string, params map[string]any, workDir string, sessionEnv []string, timeout time.Duration, priv ExecPrivilege) (string, error) {
 	toolsDir := filepath.Join(workDir, ".tools")
-	if err := os.MkdirAll(toolsDir, 0o755); err != nil {
+	if priv.Enabled {
+		if priv.ScriptDir == "" {
+			return "", errors.New("the executor script directory is not prepared")
+		}
+		toolsDir = priv.ScriptDir
+	} else if err := os.MkdirAll(toolsDir, 0o755); err != nil {
 		return "", err
 	}
 	f, err := os.CreateTemp(toolsDir, key+"-*.py")
@@ -508,17 +657,22 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 		return "", err
 	}
 	f.Close()
+	if err := prepareExecScript(priv, tmp); err != nil {
+		return "", err
+	}
 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	c := exec.CommandContext(runCtx, interp, tmp)
 	c.Dir = workDir
-	c.Env = append(os.Environ(), sessionEnv...) // session proxy env
-	for k, v := range params {                  // scalar params mirrored as TOOL_<NAME>
+	// The allowlist as the executor (execenv_unix.go), then the session proxy env.
+	c.Env = append(agentProcessEnv(priv), sessionEnv...)
+	for k, v := range params { // scalar params mirrored as TOOL_<NAME>
 		if sv, ok := scalarStr(v); ok {
 			c.Env = append(c.Env, "TOOL_"+strings.ToUpper(k)+"="+sv)
 		}
 	}
+	applyExecCredential(c, priv) // after c.Env: it sets the executor's HOME there
 	pj, _ := json.Marshal(params)
 	c.Stdin = bytes.NewReader(pj) // parameter JSON goes via stdin
 	out, err := c.CombinedOutput()
@@ -544,11 +698,26 @@ func (s *Server) runHTTPTool(ctx context.Context, key string, execRaw json.RawMe
 	if strings.TrimSpace(rawURL) == "" {
 		return actool.Errorf("http url is empty"), nil
 	}
+	// ARTEX_SANDBOX=required: the request leaves from the panel process, not from
+	// the task's worker container and its egress proxy. The task's egress policy,
+	// the one WebFetch enforces, applies here to the URL, to every redirect hop
+	// and to every connection (see sandboxHTTPTransport); a refusal is final,
+	// there is no direct fallback.
+	var sbPolicy *sandbox.EgressPolicy
+	if agent.SandboxRequired() {
+		sbPolicy = agent.SandboxEgressPolicy(ctx)
+		if err := sbPolicy.CheckURL(ctx, rawURL); err != nil {
+			return actool.Errorf("sandbox http tool blocked: " + err.Error()), nil
+		}
+	}
 	// The hook saw the parameters, not the URL they render (nor a URL written in
 	// the template): the target gate reads the rendered URL here, before the
 	// tool's own timeout starts, so a wait for an approval does not consume it.
 	if res := intercept.GateRenderedURL(ctx, key, rawURL); res.Code != "" {
 		return actool.Errorf(guard.TargetBlockMessage(res)), nil
+	}
+	if err := intercept.CheckStatefulTool(ctx, key, nil, rawURL, method); err != nil {
+		return actool.Errorf(err.Error()), nil
 	}
 	var bodyReader io.Reader
 	if spec.Body != "" {
@@ -566,11 +735,21 @@ func (s *Server) runHTTPTool(ctx context.Context, key string, execRaw json.RawMe
 	client := &http.Client{Timeout: timeoutOr(spec.TimeoutMs, 30000)}
 	// Every redirect hop goes through the target gate, as the rendered URL did.
 	client.CheckRedirect = intercept.RedirectCheck(key)
+	if intercept.ApplyAssessmentUserAgent(req) {
+		client.CheckRedirect = assessmentRedirectCheck(client.CheckRedirect)
+	}
+	if sbPolicy != nil {
+		client.CheckRedirect = sandboxRedirectCheck(sbPolicy, client.CheckRedirect)
+	}
 	// The current egress governor paces every request and redirect hop per host
 	// under the noise profile (off by default: the base transport itself). It is
 	// resolved per request, so a changed profile applies to the next call.
 	var base http.RoundTripper = http.DefaultTransport
-	if tr := s.httpToolTransport(ctx, key, spec); tr != nil {
+	tr := s.httpToolTransport(ctx, key, spec)
+	if sbPolicy != nil {
+		tr = sandboxHTTPTransport(tr, sbPolicy)
+	}
+	if tr != nil {
 		base = tr
 	}
 	client.Transport = egress.Current().Transport(key, base)
@@ -579,10 +758,56 @@ func (s *Server) runHTTPTool(ctx context.Context, key string, execRaw json.RawMe
 		return actool.Errorf("request failed: " + err.Error()), nil
 	}
 	defer resp.Body.Close()
+	intercept.RecordStatefulReadOnly(ctx, key, nil, rawURL, method)
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	out := map[string]any{"status": resp.StatusCode, "body": string(respBody)}
 	b, _ := json.Marshal(out)
 	return actool.Text(actool.Capture(tc, string(b))), nil
+}
+
+// assessmentRedirectCheck sheds the generated identifier on the first redirect
+// to another origin. net/http copies headers from the initial request for each
+// hop, so check the previous hop to keep the identifier off after that point.
+func assessmentRedirectCheck(check func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		previous := via[len(via)-1]
+		if previous.Header.Get("User-Agent") == "" || !config.SameAssessmentOrigin(previous.URL, req.URL) {
+			req.Header.Del("User-Agent")
+		}
+		return check(req, via)
+	}
+}
+
+// sandboxRedirectCheck refuses a redirect hop to a URL the task's egress policy
+// does not allow, before check runs: the call fails instead of following it.
+func sandboxRedirectCheck(policy *sandbox.EgressPolicy, check func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if err := policy.CheckURL(req.Context(), req.URL.String()); err != nil {
+			return fmt.Errorf("sandbox http tool blocked redirect: %w", err)
+		}
+		return check(req, via)
+	}
+}
+
+// sandboxHTTPTransport makes every connection of an http tool call go through
+// the WebFetch sandbox dialer, which checks the host against the policy and
+// dials only the IP it resolved and allowed. tr is httpToolTransport's result:
+// with a proxy, the proxy is the connection checked; a direct call drops the
+// environment proxy so the dialer sees the target, and keeps the pinned dialer
+// of a gated scope underneath. Keep-alive is off on every one of them, proxy or
+// not: no connection outlives the call it was checked for.
+func sandboxHTTPTransport(tr *http.Transport, policy *sandbox.EgressPolicy) *http.Transport {
+	if tr == nil {
+		base, ok := http.DefaultTransport.(*http.Transport)
+		if !ok {
+			base = &http.Transport{}
+		}
+		tr = base.Clone()
+		tr.Proxy = nil
+	}
+	tr.DisableKeepAlives = true
+	tr.DialContext = agent.SandboxScopeDialContext("http tool", policy, tr.DialContext)
+	return tr
 }
 
 // httpToolTransport is the transport of one http tool call, or nil
@@ -615,9 +840,11 @@ func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
 	proxyStr := proxyURLString(spec.Proxy)
 	var caFile string
 	if spec.UseRecordingProxy {
-		if addr := proxyURLString(s.m.ProxyAddr()); addr != "" {
+		if tr := s.m.Traffic(); tr != nil && s.m.TrafficEnabled() {
+			proxyStr = proxyURLString(tr.ProxyAddr())
+			caFile = tr.CACertPath()
+		} else if addr := proxyURLString(s.m.GlobalProxy()); addr != "" {
 			proxyStr = addr
-			caFile = s.m.ProxyCACert()
 		}
 	}
 	if proxyStr == "" {
@@ -629,6 +856,8 @@ func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
 	}
 	tr := &http.Transport{Proxy: http.ProxyURL(pu)}
 	if caFile != "" {
+		// Keep recorded HTTP requests on separate connections across redirects.
+		tr.DisableKeepAlives = true
 		if pem, err := os.ReadFile(caFile); err == nil {
 			pool := x509.NewCertPool()
 			if pool.AppendCertsFromPEM(pem) {
@@ -657,13 +886,35 @@ func identity(s string) string { return s }
 // shellQuote single-quotes a value for safe shell interpolation.
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
-// renderTemplate replaces {name} placeholders with each param's rendered value.
+// renderTemplate replaces each {name} in the original template. The inserted
+// text is not scanned again, so a value that contains {other} stays literal.
 func renderTemplate(tmpl string, params map[string]any, quote func(string) string) string {
-	out := tmpl
-	for k, v := range params {
-		out = strings.ReplaceAll(out, "{"+k+"}", quote(valToStr(v)))
+	var b strings.Builder
+	b.Grow(len(tmpl))
+	for i := 0; i < len(tmpl); {
+		start := strings.IndexByte(tmpl[i:], '{')
+		if start < 0 {
+			b.WriteString(tmpl[i:])
+			break
+		}
+		start += i
+		b.WriteString(tmpl[i:start])
+		end := strings.IndexByte(tmpl[start+1:], '}')
+		if end < 0 {
+			b.WriteString(tmpl[start:])
+			break
+		}
+		end += start + 1
+		name := tmpl[start+1 : end]
+		if v, ok := params[name]; ok {
+			b.WriteString(quote(valToStr(v)))
+			i = end + 1
+			continue
+		}
+		b.WriteByte('{')
+		i = start + 1
 	}
-	return out
+	return b.String()
 }
 
 // valToStr renders a param value: scalars as-is, arrays/objects as compact JSON.
@@ -692,4 +943,57 @@ func scalarStr(v any) (string, bool) {
 	default:
 		return "", false
 	}
+}
+
+// execScriptInSandbox stages a custom Python script and its JSON parameters into
+// symlink-confined temporary files inside the task workspace and invokes python3
+// with a short fixed-length argv (preventing E2BIG on large scripts or inputs).
+func execScriptInSandbox(ctx context.Context, key, code string, rawParams []byte, workDir string, timeoutMS int, sessionEnv []string) (sandbox.ExecResponse, error) {
+	info, ok := agent.SandboxRunInfoFromContext(ctx)
+	baseDir := info.TaskDir
+	if !ok || strings.TrimSpace(baseDir) == "" {
+		baseDir = workDir
+	}
+	if strings.TrimSpace(baseDir) == "" {
+		return sandbox.ExecResponse{}, errors.New("sandbox script tool: missing task workspace directory")
+	}
+	if err := os.MkdirAll(baseDir, 0o775); err != nil {
+		return sandbox.ExecResponse{}, fmt.Errorf("sandbox script tool: mkdir workspace: %w", err)
+	}
+	root, err := os.OpenRoot(baseDir)
+	if err != nil {
+		return sandbox.ExecResponse{}, fmt.Errorf("sandbox script tool: open workspace root: %w", err)
+	}
+	defer root.Close()
+
+	var nonce [8]byte
+	_, _ = rand.Read(nonce[:])
+	tag := hex.EncodeToString(nonce[:])
+	scriptName := ".artex-tool-" + tag + ".py"
+	paramsName := ".artex-tool-" + tag + ".json"
+
+	writeFile := func(name string, data []byte) error {
+		f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err != nil {
+			return err
+		}
+		_, werr := f.Write(data)
+		cerr := f.Close()
+		if werr != nil {
+			return werr
+		}
+		return cerr
+	}
+	if err := writeFile(scriptName, []byte(code)); err != nil {
+		return sandbox.ExecResponse{}, fmt.Errorf("sandbox script tool: stage script: %w", err)
+	}
+	defer root.Remove(scriptName)
+	if err := writeFile(paramsName, rawParams); err != nil {
+		return sandbox.ExecResponse{}, fmt.Errorf("sandbox script tool: stage params: %w", err)
+	}
+	defer root.Remove(paramsName)
+
+	wrapper := "import sys; p, s = sys.argv[1], sys.argv[2]; sys.stdin = open(p, 'r', encoding='utf-8'); code = open(s, 'r', encoding='utf-8').read(); exec(compile(code, '<custom-tool>', 'exec'), {'__name__': '__main__'})"
+	argv := []string{"python3", "-c", wrapper, "/workspace/" + paramsName, "/workspace/" + scriptName}
+	return agent.ExecInSandbox(ctx, argv, workDir, timeoutMS, sessionEnv)
 }

@@ -24,11 +24,11 @@ func names(tools []actool.CoreTool) map[string]actool.CoreTool {
 func TestWireTools(t *testing.T) {
 	dsn, _, err := db.DSN()
 	if err != nil {
-		t.Skipf("no database config (%v) — skipping", err)
+		db.SkipPGUnavailable(t, err)
 	}
 	pg, err := db.Open(dsn)
 	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
+		db.SkipPGUnavailable(t, err)
 	}
 	defer pg.Close()
 
@@ -56,13 +56,13 @@ func TestWireTools(t *testing.T) {
 	if _, ok := worker["record_fact"]; !ok {
 		t.Error("worker lost record_fact")
 	}
-	// SDK generic tools aren't seeded → ToolResolve passes them through unchanged
-	// (same object, original description — not decorated). No startup prune touches
-	// non-catalog rows, so future user-defined custom tools survive too.
+	// SDK generic tools aren't seeded, so their descriptions remain unchanged.
 	if bash, ok := worker["Bash"]; !ok {
-		t.Error("worker lost Bash (should pass through)")
+		t.Error("worker lost Bash")
 	} else if bash.Description() != actool.NewBash().Description() {
-		t.Error("Bash should pass through undecorated, but description changed")
+		t.Error("Bash description changed unexpectedly")
+	} else if _, ok := bash.(*diagnosedShellTool); !ok {
+		t.Error("Bash is missing the runtime missing-executable diagnostic wrapper")
 	}
 	// planner is not bound to record_fact → resolving a base that contains it drops it.
 	planner := names(agent.ToolResolve()(ctx, "planner", base))
@@ -73,12 +73,19 @@ func TestWireTools(t *testing.T) {
 	// Edit description + add a default to a scalar param, then confirm the resolved
 	// worker tool reflects both. Restore from code default on cleanup.
 	t.Cleanup(func() { _ = pg.UpsertToolForce(rf.Key, rf.Description, rf.Schema, mustJSON(rf.Agents)) })
+	// Facts-only contract: the fact fields, and so the
+	// editable scalar annotations, live on the facts[] items.
 	var schema map[string]any
 	_ = json.Unmarshal(rf.Schema, &schema)
-	if props, ok := schema["properties"].(map[string]any); ok {
-		if conf, ok := props["confidence"].(map[string]any); ok {
-			conf["default"] = "inferred"
-		}
+	itemProps := func(sc map[string]any) map[string]any {
+		props, _ := sc["properties"].(map[string]any)
+		facts, _ := props["facts"].(map[string]any)
+		items, _ := facts["items"].(map[string]any)
+		ip, _ := items["properties"].(map[string]any)
+		return ip
+	}
+	if conf, ok := itemProps(schema)["confidence"].(map[string]any); ok {
+		conf["default"] = "inferred"
 	}
 	edited := mustJSON(schema)
 	if err := pg.UpdateTool(rf.Key, "EDITED DESC", edited, mustJSON([]string{"worker"}), true); err != nil {
@@ -96,9 +103,8 @@ func TestWireTools(t *testing.T) {
 	// Default injection: omit confidence → handler input should carry the default.
 	// We can't run the real handler (nil store), but InputSchema must show the default.
 	sc := got.InputSchema()
-	props := sc["properties"].(map[string]any)
-	conf := props["confidence"].(map[string]any)
-	if conf["default"] != "inferred" {
+	conf, _ := itemProps(sc)["confidence"].(map[string]any)
+	if conf == nil || conf["default"] != "inferred" {
 		t.Errorf("confidence.default = %v, want inferred", conf["default"])
 	}
 }
@@ -109,11 +115,11 @@ func TestWireTools(t *testing.T) {
 func TestHealListTaskCredentialsSchema(t *testing.T) {
 	dsn, _, err := db.DSN()
 	if err != nil {
-		t.Skipf("no database config (%v) — skipping", err)
+		db.SkipPGUnavailable(t, err)
 	}
 	pg, err := db.Open(dsn)
 	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
+		db.SkipPGUnavailable(t, err)
 	}
 	t.Cleanup(func() { pg.Close() })
 	s := &Server{m: &Manager{pg: pg}}

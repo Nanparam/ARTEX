@@ -27,27 +27,25 @@ import { Input } from "@/components/ui/input";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Progress } from "@/components/ui/progress";
 import { Switch } from "@/components/ui/switch";
+import { intlLocale, t } from "@/i18n";
 import { api } from "@/lib/api";
+import { formatTokens } from "@/lib/format";
+import { setVisibleInterval } from "@/lib/polling";
+import { taskAssetTypeLabel } from "@/lib/task-assets";
 import type {
   AssetInterceptKind,
   AssetInterceptRule,
-  Finding,
-  ModelTokenStat,
-  Stats,
-  Task,
+  NewAssetType,
   TaskConstraint,
   TaskGoal,
-  TaskNode,
   TaskScopeRow,
 } from "@/lib/types";
-import { setVisibleInterval } from "@/lib/polling";
 
-// Compact token count formatting (12345 → 12.3k, 2000000 → 2M).
-function fmtTokens(n: number): string {
-  if (n >= 1_000_000) return (n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1) + "M";
-  if (n >= 1000) return (n / 1000).toFixed(n >= 10000 ? 0 : 1) + "k";
-  return String(n);
-}
+import { initialOverviewTabState, overviewTabReducer } from "../_state/overview-tab.reducer";
+import {
+  initialTaskInterceptRulesCardState,
+  taskInterceptRulesCardReducer,
+} from "../_state/task-intercept-rules-card.reducer";
 
 // Cache hit rate = cache read / input (InputTokens already includes the cache_read subset, so the ratio is 0–100%).
 function cacheHitRate(cacheRead: number, input: number): string {
@@ -60,24 +58,24 @@ function scopeValue(row: TaskScopeRow): string {
   if (row.value) return row.value;
   if (row.domain) return row.domain;
   if (row.net) return row.net;
-  if (row.company_id) return row.company_name?.trim() ? row.company_name : `Company #${row.company_id}`;
+  if (row.company_id) return row.company_name?.trim() ? row.company_name : t("Company #{id}", { id: row.company_id });
   return "—";
 }
 
 const SCOPE_KIND_LABELS: Record<TaskScopeRow["kind"], string> = {
-  company: "Company",
-  root_domain: "Root domain",
-  subdomain: "Subdomain",
+  company: t("Company"),
+  root_domain: t("Root domain"),
+  subdomain: t("Subdomain"),
   ip: "IP",
   cidr: "CIDR",
   icp: "ICP",
-  keyword: "Keyword",
+  keyword: t("Keyword"),
 };
 
 const SCOPE_SOURCE_LABELS: Record<TaskScopeRow["source"], string> = {
-  auto: "Auto",
-  agent: "Agent",
-  manual: "Manual",
+  auto: t("Auto"),
+  agent: t("Agent"),
+  manual: t("Manual"),
 };
 
 function StatCard({
@@ -105,53 +103,28 @@ function StatCard({
 }
 
 export function OverviewTab({ taskId }: { taskId: string }) {
-  const [task, setTask] = React.useState<Task | null>(null);
-  const [stats, setStats] = React.useState<Stats | null>(null);
-  const [intents, setIntents] = React.useState<TaskNode[]>([]);
-  const [findings, setFindings] = React.useState<Finding[]>([]);
-  const [coverage, setCoverage] = React.useState<{
-    enabled: boolean;
-    scope_rows: number;
-    denominator: number;
-    tested: number;
-    pct: number | null;
-    by_type: { type: string; total: number; tested: number }[];
-    gaps?: { kind: string; surface?: string; risk_area: string }[];
-    completeness?: { complete: boolean; state: string; caveat: string };
-  } | null>(null);
-  // Intent ids currently re-running ("__all__" means the batch); used to disable buttons + spinners.
-  const [rerunning, setRerunning] = React.useState<Set<string>>(new Set());
+  const [state, dispatch] = React.useReducer(overviewTabReducer, initialOverviewTabState);
+  const { data, rerunning, modelTokens } = state;
+  const { task, stats, intents, findings, coverage } = data;
   // Test scope list + add-form state.
-  const [scope, setScope] = React.useState<TaskScopeRow[]>([]);
-  const [scopeKind, setScopeKind] = React.useState<TaskScopeRow["kind"]>("root_domain");
-  const [scopeValueInput, setScopeValueInput] = React.useState("");
-  const [scopeBusy, setScopeBusy] = React.useState(false);
-  const [scopeErr, setScopeErr] = React.useState("");
-  // Token usage per model (from the always-on llm_usage metering ledger, exact per call).
-  const [modelTokens, setModelTokens] = React.useState<ModelTokenStat[]>([]);
+  const { rows: scope } = state.scope;
+  const { pending: scopeBusy, error: scopeErr } = state.requests.scope;
+  const { kind: scopeKind, value: scopeValueInput } = state.scope.form;
   // Goal management: goal list + add form + inline edit state.
-  const [goals, setGoals] = React.useState<TaskGoal[]>([]);
-  const [goalText, setGoalText] = React.useState("");
-  const [goalVuln, setGoalVuln] = React.useState("");
-  const [goalBusy, setGoalBusy] = React.useState(false);
-  const [goalErr, setGoalErr] = React.useState("");
-  const [editingGoalId, setEditingGoalId] = React.useState<string | null>(null);
-  const [editText, setEditText] = React.useState("");
-  const [editVuln, setEditVuln] = React.useState("");
+  const { items: goals } = state.goals;
+  const { pending: goalBusy, error: goalErr } = state.requests.goals;
+  const { text: goalText, vulnclass: goalVuln } = state.goals.form;
+  const { id: editingGoalId, text: editText, vulnclass: editVuln } = state.goals.editor;
   // Constraint management: constraint list + add form + inline edit state.
-  const [constraints, setConstraints] = React.useState<TaskConstraint[]>([]);
-  const [conText, setConText] = React.useState("");
-  const [conKind, setConKind] = React.useState<TaskConstraint["kind"]>("deny");
-  const [conBusy, setConBusy] = React.useState(false);
-  const [conErr, setConErr] = React.useState("");
-  const [editingConId, setEditingConId] = React.useState<string | null>(null);
-  const [editConText, setEditConText] = React.useState("");
-  const [editConKind, setEditConKind] = React.useState<TaskConstraint["kind"]>("deny");
+  const { items: constraints } = state.constraints;
+  const { pending: conBusy, error: conErr } = state.requests.constraints;
+  const { text: conText, kind: conKind } = state.constraints.form;
+  const { id: editingConId, text: editConText, kind: editConKind } = state.constraints.editor;
 
   const loadTokens = React.useCallback(async () => {
     try {
       const resp = await api.tokensByModel(taskId);
-      setModelTokens(resp.models);
+      dispatch({ type: "tokensLoaded", models: resp.models });
     } catch {
       // Ignore: without PG the endpoint errors and the card stays empty
     }
@@ -160,7 +133,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const loadScope = React.useCallback(async () => {
     try {
       const resp = await api.taskScope(taskId);
-      setScope(resp.scope);
+      dispatch({ type: "scopeLoaded", rows: resp.scope });
     } catch {
       // Ignore: without an asset store the endpoint 503s and the scope card stays empty
     }
@@ -169,7 +142,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const loadGoals = React.useCallback(async () => {
     try {
       const resp = await api.taskGoals(taskId);
-      setGoals(resp.goals);
+      dispatch({ type: "goalsLoaded", goals: resp.goals });
     } catch {
       // Ignore: transient error, the next poll retries
     }
@@ -178,50 +151,43 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const addGoal = async () => {
     const text = goalText.trim();
     if (!text) return;
-    setGoalBusy(true);
-    setGoalErr("");
+    dispatch({ type: "request/started", key: "goals" });
     try {
       await api.addGoal(taskId, text, goalVuln.trim() || undefined);
-      setGoalText("");
-      setGoalVuln("");
+      dispatch({ type: "goalAdded" });
       await loadGoals();
     } catch (e) {
-      setGoalErr(e instanceof Error ? e.message : "Failed to add");
+      dispatch({ type: "request/failed", key: "goals", error: e instanceof Error ? e.message : t("Failed to add") });
     } finally {
-      setGoalBusy(false);
+      dispatch({ type: "request/finished", key: "goals" });
     }
   };
 
   const startEditGoal = (g: TaskGoal) => {
-    setEditingGoalId(g.id);
-    setEditText(g.text);
-    setEditVuln(g.vulnclass ?? "");
+    dispatch({ type: "goalEditStarted", goal: g });
   };
 
   const cancelEditGoal = () => {
-    setEditingGoalId(null);
-    setEditText("");
-    setEditVuln("");
+    dispatch({ type: "goalEditCancelled" });
   };
 
   const saveEditGoal = async (g: TaskGoal) => {
     const text = editText.trim();
     if (!text) return;
-    setGoalBusy(true);
-    setGoalErr("");
+    dispatch({ type: "request/started", key: "goals" });
     try {
       await api.updateGoal(taskId, g.id, text, editVuln.trim() || undefined);
       cancelEditGoal();
       await loadGoals();
     } catch (e) {
-      setGoalErr(e instanceof Error ? e.message : "Failed to save");
+      dispatch({ type: "request/failed", key: "goals", error: e instanceof Error ? e.message : t("Failed to save") });
     } finally {
-      setGoalBusy(false);
+      dispatch({ type: "request/finished", key: "goals" });
     }
   };
 
   const removeGoal = async (g: TaskGoal) => {
-    setGoals((prev) => prev.filter((x) => x.id !== g.id));
+    dispatch({ type: "goalRemoved", id: g.id });
     try {
       await api.deleteGoal(taskId, g.id);
     } catch {
@@ -232,7 +198,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const loadConstraints = React.useCallback(async () => {
     try {
       const resp = await api.taskConstraints(taskId);
-      setConstraints(resp.constraints);
+      dispatch({ type: "constraintsLoaded", constraints: resp.constraints });
     } catch {
       // Ignore: transient error, the next poll retries
     }
@@ -241,49 +207,51 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const addConstraint = async () => {
     const text = conText.trim();
     if (!text) return;
-    setConBusy(true);
-    setConErr("");
+    dispatch({ type: "request/started", key: "constraints" });
     try {
       await api.addConstraint(taskId, text, conKind);
-      setConText("");
+      dispatch({ type: "constraintAdded" });
       await loadConstraints();
     } catch (e) {
-      setConErr(e instanceof Error ? e.message : "Failed to add");
+      dispatch({
+        type: "request/failed",
+        key: "constraints",
+        error: e instanceof Error ? e.message : t("Failed to add"),
+      });
     } finally {
-      setConBusy(false);
+      dispatch({ type: "request/finished", key: "constraints" });
     }
   };
 
   const startEditConstraint = (c: TaskConstraint) => {
-    setEditingConId(c.id);
-    setEditConText(c.text);
-    setEditConKind(c.kind);
+    dispatch({ type: "constraintEditStarted", constraint: c });
   };
 
   const cancelEditConstraint = () => {
-    setEditingConId(null);
-    setEditConText("");
-    setEditConKind("deny");
+    dispatch({ type: "constraintEditCancelled" });
   };
 
   const saveEditConstraint = async (c: TaskConstraint) => {
     const text = editConText.trim();
     if (!text) return;
-    setConBusy(true);
-    setConErr("");
+    dispatch({ type: "request/started", key: "constraints" });
     try {
       await api.updateConstraint(taskId, c.id, text, editConKind);
       cancelEditConstraint();
       await loadConstraints();
     } catch (e) {
-      setConErr(e instanceof Error ? e.message : "Failed to save");
+      dispatch({
+        type: "request/failed",
+        key: "constraints",
+        error: e instanceof Error ? e.message : t("Failed to save"),
+      });
     } finally {
-      setConBusy(false);
+      dispatch({ type: "request/finished", key: "constraints" });
     }
   };
 
   const removeConstraint = async (c: TaskConstraint) => {
-    setConstraints((prev) => prev.filter((x) => x.id !== c.id));
+    dispatch({ type: "constraintRemoved", id: c.id });
     try {
       await api.deleteConstraint(taskId, c.id);
     } catch {
@@ -294,21 +262,20 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const addScope = async () => {
     const value = scopeValueInput.trim();
     if (!value) return;
-    setScopeBusy(true);
-    setScopeErr("");
+    dispatch({ type: "request/started", key: "scope" });
     try {
       await api.addTaskScope(taskId, scopeKind, value);
-      setScopeValueInput("");
+      dispatch({ type: "scopeAdded" });
       await loadScope();
     } catch (e) {
-      setScopeErr(e instanceof Error ? e.message : "Failed to add");
+      dispatch({ type: "request/failed", key: "scope", error: e instanceof Error ? e.message : t("Failed to add") });
     } finally {
-      setScopeBusy(false);
+      dispatch({ type: "request/finished", key: "scope" });
     }
   };
 
   const removeScope = async (row: TaskScopeRow) => {
-    setScope((prev) => prev.filter((s) => s.id !== row.id));
+    dispatch({ type: "scopeRemoved", id: row.id });
     try {
       await api.deleteTaskScope(taskId, row.id);
     } catch {
@@ -316,20 +283,14 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     }
   };
 
-  const markRerun = (key: string, on: boolean) =>
-    setRerunning((prev) => {
-      const next = new Set(prev);
-      if (on) next.add(key);
-      else next.delete(key);
-      return next;
-    });
+  const markRerun = (key: string, on: boolean) => dispatch({ type: "rerunMarked", key, on });
 
   // Re-run one: set back to open (optimistic local state update, 3s poll as backstop); a worker re-claims it and runs from scratch.
   const rerunOne = async (id: string) => {
     markRerun(id, true);
     try {
       await api.rerunIntent(taskId, id);
-      setIntents((prev) => prev.map((i) => (i.id === id ? { ...i, state: "open" } : i)));
+      dispatch({ type: "intentRerun", id });
     } catch {
       // Ignore failures: the next poll still shows blocked and the user can click again
     } finally {
@@ -342,7 +303,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     markRerun("__all__", true);
     try {
       await api.rerunBlocked(taskId);
-      setIntents((prev) => prev.map((i) => (i.state === "blocked" ? { ...i, state: "open" } : i)));
+      dispatch({ type: "blockedIntentsRerun" });
     } catch {
       // ignore
     } finally {
@@ -366,8 +327,9 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         ]);
         if (cancelled) return;
         const activeTask = statsResp.active_task;
-        setTask(
-          activeTask
+        dispatch({
+          type: "overviewLoaded",
+          task: activeTask
             ? {
                 ...taskResp,
                 in_flight: activeTask.in_flight,
@@ -377,16 +339,16 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                 paused: activeTask.paused,
               }
             : taskResp,
-        );
-        setStats(statsResp);
-        setIntents(intentsResp);
-        setFindings(findingsResp);
+          stats: statsResp,
+          intents: intentsResp,
+          findings: findingsResp,
+        });
         // coverage is independent + may 503 when no asset store — fetch separately so
         // its failure never blocks the others.
         api
           .taskCoverage(taskId)
           .then((c) => {
-            if (!cancelled) setCoverage(c);
+            if (!cancelled) dispatch({ type: "coverageLoaded", coverage: c });
           })
           .catch(() => {
             // A transient coverage failure is retried by the next poll.
@@ -439,16 +401,16 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
-            <TargetIcon className="size-4 text-primary" /> Task description & goal
+            <TargetIcon className="size-4 text-primary" /> {t("Task description & goal")}
           </CardTitle>
         </CardHeader>
         <CardContent className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <div className="flex flex-col gap-1.5">
-            <div className="text-xs font-medium text-muted-foreground">Description</div>
+            <div className="text-xs font-medium text-muted-foreground">{t("Description")}</div>
             <p className="text-sm whitespace-pre-wrap break-words">{task?.description?.trim() || "—"}</p>
           </div>
           <div className="flex flex-col gap-1.5">
-            <div className="text-xs font-medium text-muted-foreground">Goal</div>
+            <div className="text-xs font-medium text-muted-foreground">{t("Goal")}</div>
             <p className="text-sm whitespace-pre-wrap break-words">{task?.goal?.trim() || "—"}</p>
           </div>
         </CardContent>
@@ -458,9 +420,11 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
-            <ListChecksIcon className="size-4 text-primary" /> Goal management
+            <ListChecksIcon className="size-4 text-primary" /> {t("Goal management")}
             <span className="text-muted-foreground text-xs font-normal">
-              (final verifiable goals, {goals.length} in total; adds/edits notify the planner and revive the task)
+              {t("(final verifiable goals, {count} in total; adds/edits notify the planner and revive the task)", {
+                count: goals.length,
+              })}
             </span>
           </CardTitle>
         </CardHeader>
@@ -469,9 +433,9 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           <div className="flex flex-wrap items-center gap-2">
             <Input
               className="h-7 min-w-56 flex-1 text-sm"
-              placeholder="Add a goal, e.g. 'gain unauthorized access with an admin account'"
+              placeholder={t("Add a goal, e.g. 'gain unauthorized access with an admin account'")}
               value={goalText}
-              onChange={(e) => setGoalText(e.target.value)}
+              onChange={(e) => dispatch({ type: "goalFormChanged", patch: { text: e.target.value } })}
               onKeyDown={(e) => {
                 if (e.key === "Enter") void addGoal();
               }}
@@ -479,16 +443,16 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             />
             <Input
               className="h-7 w-32 text-sm"
-              placeholder="Vulnerability class (optional)"
+              placeholder={t("Vulnerability class (optional)")}
               value={goalVuln}
-              onChange={(e) => setGoalVuln(e.target.value)}
+              onChange={(e) => dispatch({ type: "goalFormChanged", patch: { vulnclass: e.target.value } })}
               onKeyDown={(e) => {
                 if (e.key === "Enter") void addGoal();
               }}
               disabled={goalBusy}
             />
             <Button size="sm" variant="outline" disabled={goalBusy || !goalText.trim()} onClick={() => void addGoal()}>
-              <PlusIcon className="size-3.5" /> Add
+              <PlusIcon className="size-3.5" /> {t("Add")}
             </Button>
             {goalErr && <span className="text-xs text-red-500">{goalErr}</span>}
           </div>
@@ -501,7 +465,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                     <Input
                       className="h-7 min-w-56 flex-1 text-sm"
                       value={editText}
-                      onChange={(e) => setEditText(e.target.value)}
+                      onChange={(e) => dispatch({ type: "goalEditorChanged", patch: { text: e.target.value } })}
                       onKeyDown={(e) => {
                         if (e.key === "Enter") void saveEditGoal(g);
                         if (e.key === "Escape") cancelEditGoal();
@@ -511,9 +475,9 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                     />
                     <Input
                       className="h-7 w-32 text-sm"
-                      placeholder="Vulnerability class (optional)"
+                      placeholder={t("Vulnerability class (optional)")}
                       value={editVuln}
-                      onChange={(e) => setEditVuln(e.target.value)}
+                      onChange={(e) => dispatch({ type: "goalEditorChanged", patch: { vulnclass: e.target.value } })}
                       onKeyDown={(e) => {
                         if (e.key === "Enter") void saveEditGoal(g);
                         if (e.key === "Escape") cancelEditGoal();
@@ -571,7 +535,11 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               )}
             </div>
           ) : (
-            <p className="text-muted-foreground text-sm">No goals yet. Once added, the planner dispatches exploration intents from them and judges completion.</p>
+            <p className="text-muted-foreground text-sm">
+              {t(
+                "No goals yet. Once added, the planner dispatches exploration intents from them and judges completion.",
+              )}
+            </p>
           )}
         </CardContent>
       </Card>
@@ -581,9 +549,12 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
-            <ShieldAlertIcon className="size-4 text-amber-500" /> Operation constraints
+            <ShieldAlertIcon className="size-4 text-amber-500" /> {t("Operation constraints")}
             <span className="text-muted-foreground text-xs font-normal">
-              (bounds planner/worker exploration, {constraints.length} in total; changes take effect at the next planning round)
+              {t(
+                "(bounds planner/worker exploration, {count} in total; changes take effect at the next planning round)",
+                { count: constraints.length },
+              )}
             </span>
           </CardTitle>
         </CardHeader>
@@ -593,16 +564,18 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             <NativeSelect
               size="sm"
               value={conKind}
-              onChange={(e) => setConKind(e.target.value as TaskConstraint["kind"])}
+              onChange={(e) =>
+                dispatch({ type: "constraintFormChanged", patch: { kind: e.target.value as TaskConstraint["kind"] } })
+              }
             >
-              <NativeSelectOption value="deny">Deny</NativeSelectOption>
-              <NativeSelectOption value="allow">Allow</NativeSelectOption>
+              <NativeSelectOption value="deny">{t("Deny")}</NativeSelectOption>
+              <NativeSelectOption value="allow">{t("Allow")}</NativeSelectOption>
             </NativeSelect>
             <Input
               className="h-7 min-w-56 flex-1 text-sm"
-              placeholder="One operation constraint, e.g. 'test only the current port, do not scan other ports'"
+              placeholder={t("One operation constraint, e.g. 'test only the current port, do not scan other ports'")}
               value={conText}
-              onChange={(e) => setConText(e.target.value)}
+              onChange={(e) => dispatch({ type: "constraintFormChanged", patch: { text: e.target.value } })}
               onKeyDown={(e) => {
                 if (e.key === "Enter") void addConstraint();
               }}
@@ -614,7 +587,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               disabled={conBusy || !conText.trim()}
               onClick={() => void addConstraint()}
             >
-              <PlusIcon className="size-3.5" /> Add
+              <PlusIcon className="size-3.5" /> {t("Add")}
             </Button>
             {conErr && <span className="text-xs text-red-500">{conErr}</span>}
           </div>
@@ -627,15 +600,20 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                     <NativeSelect
                       size="sm"
                       value={editConKind}
-                      onChange={(e) => setEditConKind(e.target.value as TaskConstraint["kind"])}
+                      onChange={(e) =>
+                        dispatch({
+                          type: "constraintEditorChanged",
+                          patch: { kind: e.target.value as TaskConstraint["kind"] },
+                        })
+                      }
                     >
-                      <NativeSelectOption value="deny">Deny</NativeSelectOption>
-                      <NativeSelectOption value="allow">Allow</NativeSelectOption>
+                      <NativeSelectOption value="deny">{t("Deny")}</NativeSelectOption>
+                      <NativeSelectOption value="allow">{t("Allow")}</NativeSelectOption>
                     </NativeSelect>
                     <Input
                       className="h-7 min-w-56 flex-1 text-sm"
                       value={editConText}
-                      onChange={(e) => setEditConText(e.target.value)}
+                      onChange={(e) => dispatch({ type: "constraintEditorChanged", patch: { text: e.target.value } })}
                       onKeyDown={(e) => {
                         if (e.key === "Enter") void saveEditConstraint(c);
                         if (e.key === "Escape") cancelEditConstraint();
@@ -671,7 +649,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                           : "bg-red-500/15 text-red-600 dark:text-red-400"
                       }`}
                     >
-                      {c.kind === "allow" ? "Allow" : "Deny"}
+                      {c.kind === "allow" ? t("Allow") : t("Deny")}
                     </span>
                     <span className="min-w-0 flex-1 break-words">{c.text}</span>
                     <Button
@@ -698,7 +676,9 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             </div>
           ) : (
             <p className="text-muted-foreground text-sm">
-              No operation constraints yet. They are extracted automatically from the description/goal at task creation; you can also add, edit, or delete them here to bound which operations are allowed/denied.
+              {t(
+                "No operation constraints yet. They are extracted automatically from the description/goal at task creation; you can also add, edit, or delete them here to bound which operations are allowed/denied.",
+              )}
             </p>
           )}
         </CardContent>
@@ -708,8 +688,10 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">
-              <TargetIcon className="size-4 text-emerald-500" /> Asset test coverage
-              <span className="text-muted-foreground text-xs font-normal">(rough estimate, for reference only)</span>
+              <TargetIcon className="size-4 text-emerald-500" /> {t("Asset test coverage")}
+              <span className="text-muted-foreground text-xs font-normal">
+                {t("(rough estimate, for reference only)")}
+              </span>
             </CardTitle>
           </CardHeader>
           <CardContent className="flex flex-col gap-3">
@@ -718,7 +700,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                 {coverage.pct != null ? Math.round(coverage.pct * 100) + "%" : "—"}
               </span>
               <span className="text-muted-foreground text-sm">
-                Tested {coverage.tested} / in scope {coverage.denominator}
+                {t("Tested {tested} / in scope {total}", { tested: coverage.tested, total: coverage.denominator })}
               </span>
             </div>
             {coverage.pct != null && <Progress value={Math.round(coverage.pct * 100)} />}
@@ -726,7 +708,10 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               <div className="flex flex-wrap gap-1.5 text-xs">
                 {coverage.by_type.map((b) => (
                   <span key={b.type} className="bg-muted rounded px-1.5 py-0.5">
-                    <span className="text-muted-foreground">{b.type}</span>{" "}
+                    <span className="text-muted-foreground">
+                      {(taskAssetTypeLabel as (x: NewAssetType) => string | undefined)(b.type as NewAssetType) ||
+                        b.type}
+                    </span>{" "}
                     <span className="tabular-nums font-medium">
                       {b.tested}/{b.total}
                     </span>
@@ -739,11 +724,11 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             )}
             {coverage.gaps && (
               <div className="text-xs">
-                <span className="font-medium">Coverage gaps: {coverage.gaps.length}</span>
+                <span className="font-medium">{t("Coverage gaps: {count}", { count: coverage.gaps.length })}</span>
                 <ul className="text-muted-foreground mt-1 list-disc pl-4">
                   {coverage.gaps.map((g, i) => (
                     <li key={i}>
-                      {g.kind} {g.surface ? g.surface + " " : ""}
+                      {t(g.kind)} {g.surface ? g.surface + " " : ""}
                       {g.risk_area}
                     </li>
                   ))}
@@ -757,9 +742,11 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
-            <CoinsIcon className="size-4 text-amber-500" /> LLM token usage
+            <CoinsIcon className="size-4 text-amber-500" /> {t("LLM token usage")}
             <span className="text-muted-foreground text-xs font-normal">
-              (per model{tokenTotals.calls > 0 ? `, ${tokenTotals.calls} calls in total` : ""})
+              {tokenTotals.calls > 0
+                ? t("(per model, {count} calls in total)", { count: tokenTotals.calls })
+                : t("(per model)")}
             </span>
           </CardTitle>
         </CardHeader>
@@ -769,19 +756,19 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               {/* Totals overview */}
               <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 text-sm">
                 <span className="tabular-nums">
-                  <span className="text-muted-foreground">Input </span>
-                  <span className="font-semibold">{fmtTokens(tokenTotals.input)}</span>
+                  <span className="text-muted-foreground">{t("Input")} </span>
+                  <span className="font-semibold">{formatTokens(tokenTotals.input)}</span>
                 </span>
                 <span className="tabular-nums">
-                  <span className="text-muted-foreground">Output </span>
-                  <span className="font-semibold">{fmtTokens(tokenTotals.output)}</span>
+                  <span className="text-muted-foreground">{t("Output")} </span>
+                  <span className="font-semibold">{formatTokens(tokenTotals.output)}</span>
                 </span>
                 <span className="tabular-nums">
-                  <span className="text-muted-foreground">Cache read </span>
-                  <span className="font-semibold">{fmtTokens(tokenTotals.cacheRead)}</span>
+                  <span className="text-muted-foreground">{t("Cache read")} </span>
+                  <span className="font-semibold">{formatTokens(tokenTotals.cacheRead)}</span>
                 </span>
                 <span className="tabular-nums">
-                  <span className="text-muted-foreground">Cache hit rate </span>
+                  <span className="text-muted-foreground">{t("Cache hit rate")} </span>
                   <span className="font-semibold text-emerald-500">
                     {cacheHitRate(tokenTotals.cacheRead, tokenTotals.input)}
                   </span>
@@ -792,12 +779,12 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                 <table className="w-full text-sm">
                   <thead>
                     <tr className="text-muted-foreground border-b text-left text-xs">
-                      <th className="py-1.5 pr-3 font-medium">Model</th>
-                      <th className="py-1.5 pr-3 text-right font-medium">Calls</th>
-                      <th className="py-1.5 pr-3 text-right font-medium">Input</th>
-                      <th className="py-1.5 pr-3 text-right font-medium">Output</th>
-                      <th className="py-1.5 pr-3 text-right font-medium">Cache read</th>
-                      <th className="py-1.5 text-right font-medium">Hit rate</th>
+                      <th className="py-1.5 pr-3 font-medium">{t("Model")}</th>
+                      <th className="py-1.5 pr-3 text-right font-medium">{t("Calls")}</th>
+                      <th className="py-1.5 pr-3 text-right font-medium">{t("Input")}</th>
+                      <th className="py-1.5 pr-3 text-right font-medium">{t("Output")}</th>
+                      <th className="py-1.5 pr-3 text-right font-medium">{t("Cache read")}</th>
+                      <th className="py-1.5 text-right font-medium">{t("Hit rate")}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -807,9 +794,9 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                           {m.model}
                         </td>
                         <td className="py-1.5 pr-3 text-right tabular-nums">{m.calls}</td>
-                        <td className="py-1.5 pr-3 text-right tabular-nums">{fmtTokens(m.input_tokens)}</td>
-                        <td className="py-1.5 pr-3 text-right tabular-nums">{fmtTokens(m.output_tokens)}</td>
-                        <td className="py-1.5 pr-3 text-right tabular-nums">{fmtTokens(m.cache_read_tokens)}</td>
+                        <td className="py-1.5 pr-3 text-right tabular-nums">{formatTokens(m.input_tokens)}</td>
+                        <td className="py-1.5 pr-3 text-right tabular-nums">{formatTokens(m.output_tokens)}</td>
+                        <td className="py-1.5 pr-3 text-right tabular-nums">{formatTokens(m.cache_read_tokens)}</td>
                         <td className="py-1.5 text-right tabular-nums text-emerald-500">
                           {cacheHitRate(m.cache_read_tokens, m.input_tokens)}
                         </td>
@@ -820,7 +807,9 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               </div>
             </>
           ) : (
-            <p className="text-muted-foreground text-sm">No LLM usage yet (the task has made no calls, or records are still being written).</p>
+            <p className="text-muted-foreground text-sm">
+              {t("No LLM usage yet (the task has made no calls, or records are still being written).")}
+            </p>
           )}
         </CardContent>
       </Card>
@@ -828,9 +817,9 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
-            <ShieldCheckIcon className="size-4 text-emerald-500" /> Test scope
+            <ShieldCheckIcon className="size-4 text-emerald-500" /> {t("Test scope")}
             <span className="text-muted-foreground text-xs font-normal">
-              (coverage scope, not enforced, {scope.length} in total)
+              {t("(coverage scope, not enforced, {count} in total)", { count: scope.length })}
             </span>
           </CardTitle>
         </CardHeader>
@@ -840,31 +829,33 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             <NativeSelect
               size="sm"
               value={scopeKind}
-              onChange={(e) => setScopeKind(e.target.value as TaskScopeRow["kind"])}
+              onChange={(e) =>
+                dispatch({ type: "scopeFormChanged", patch: { kind: e.target.value as TaskScopeRow["kind"] } })
+              }
             >
-              <NativeSelectOption value="root_domain">Root domain</NativeSelectOption>
-              <NativeSelectOption value="subdomain">Subdomain</NativeSelectOption>
+              <NativeSelectOption value="root_domain">{t("Root domain")}</NativeSelectOption>
+              <NativeSelectOption value="subdomain">{t("Subdomain")}</NativeSelectOption>
               <NativeSelectOption value="ip">IP</NativeSelectOption>
               <NativeSelectOption value="cidr">CIDR</NativeSelectOption>
               <NativeSelectOption value="icp">ICP</NativeSelectOption>
-              <NativeSelectOption value="keyword">Keyword</NativeSelectOption>
-              <NativeSelectOption value="company">Company</NativeSelectOption>
+              <NativeSelectOption value="keyword">{t("Keyword")}</NativeSelectOption>
+              <NativeSelectOption value="company">{t("Company")}</NativeSelectOption>
             </NativeSelect>
             <Input
               className="h-7 w-56 text-sm"
               placeholder={
                 scopeKind === "company"
-                  ? "Company name or id"
+                  ? t("Company name or id")
                   : scopeKind === "ip" || scopeKind === "cidr"
-                    ? "e.g. 10.0.0.1 or 10.0.0.0/24"
+                    ? t("e.g. 10.0.0.1 or 10.0.0.0/24")
                     : scopeKind === "icp"
-                      ? "e.g. Beijing ICP No.12345678-1"
+                      ? t("e.g. Beijing ICP No.12345678-1")
                       : scopeKind === "keyword"
-                        ? "e.g. a company-name keyword"
-                        : "e.g. example.com"
+                        ? t("e.g. a company-name keyword")
+                        : t("e.g. example.com")
               }
               value={scopeValueInput}
-              onChange={(e) => setScopeValueInput(e.target.value)}
+              onChange={(e) => dispatch({ type: "scopeFormChanged", patch: { value: e.target.value } })}
               onKeyDown={(e) => {
                 if (e.key === "Enter") void addScope();
               }}
@@ -876,7 +867,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               disabled={scopeBusy || !scopeValueInput.trim()}
               onClick={() => void addScope()}
             >
-              <PlusIcon className="size-3.5" /> Add
+              <PlusIcon className="size-3.5" /> {t("Add")}
             </Button>
             {scopeErr && <span className="text-xs text-red-500">{scopeErr}</span>}
           </div>
@@ -900,13 +891,15 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                       <Trash2Icon className="size-3.5 text-red-500" />
                     </Button>
                   ) : (
-                    <span className="text-muted-foreground shrink-0 text-xs">Inherited</span>
+                    <span className="text-muted-foreground shrink-0 text-xs">{t("Inherited")}</span>
                   )}
                 </div>
               ))}
             </div>
           ) : (
-            <p className="text-muted-foreground text-sm">No test scope yet; once added it serves as the asset coverage denominator.</p>
+            <p className="text-muted-foreground text-sm">
+              {t("No test scope yet; once added it serves as the asset coverage denominator.")}
+            </p>
           )}
         </CardContent>
       </Card>
@@ -914,12 +907,12 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
-            <ActivityIcon className="size-4 text-blue-500" /> Heartbeat
+            <ActivityIcon className="size-4 text-blue-500" /> {t("Heartbeat")}
           </CardTitle>
         </CardHeader>
         <CardContent className="grid grid-cols-2 gap-4 sm:grid-cols-4">
           <div>
-            <div className="text-xs text-muted-foreground">Engine state</div>
+            <div className="text-xs text-muted-foreground">{t("Engine state")}</div>
             <StatusBadge
               domain="engine"
               value={stats?.engine_mode ?? task?.engine_mode ?? "idle"}
@@ -928,28 +921,28 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             />
           </div>
           <div>
-            <div className="text-xs text-muted-foreground">Running workers</div>
+            <div className="text-xs text-muted-foreground">{t("Running workers")}</div>
             <div className="mt-1 text-lg font-semibold tabular-nums">{running.length}</div>
           </div>
           <div>
-            <div className="text-xs text-muted-foreground">Last activity</div>
+            <div className="text-xs text-muted-foreground">{t("Last activity")}</div>
             <div className="mt-1 inline-flex items-center gap-1 text-sm">
               <ClockIcon className="size-3.5" />
-              {task?.last_activity ? new Date(task.last_activity).toLocaleTimeString("zh-CN") : "—"}
+              {task?.last_activity ? new Date(task.last_activity).toLocaleTimeString(intlLocale) : "—"}
             </div>
           </div>
           <div>
             <div className="text-xs text-muted-foreground">
-              Goals {task?.goals_met ?? 0}/{task?.goals_total ?? 0}
+              {t("Goals {met}/{total}", { met: task?.goals_met ?? 0, total: task?.goals_total ?? 0 })}
             </div>
             <Progress value={goalsPct} className="mt-2" />
           </div>
           {task?.completed_unix && task.completed_unix > 0 ? (
             <div>
-              <div className="text-xs text-muted-foreground">Completed at</div>
+              <div className="text-xs text-muted-foreground">{t("Completed at")}</div>
               <div className="mt-1 inline-flex items-center gap-1 text-sm">
                 <ClockIcon className="size-3.5" />
-                {new Date(task.completed_unix * 1000).toLocaleString("zh-CN")}
+                {new Date(task.completed_unix * 1000).toLocaleString(intlLocale)}
               </div>
             </div>
           ) : null}
@@ -961,7 +954,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-sm">
-              <TargetIcon className="size-4" /> Running intents
+              <TargetIcon className="size-4" /> {t("Running intents")}
             </CardTitle>
           </CardHeader>
           <CardContent className="flex flex-col gap-2">
@@ -971,32 +964,32 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                 <span className="min-w-0 flex-1 truncate">{i.payload}</span>
               </div>
             ))}
-            {running.length === 0 && <p className="text-sm text-muted-foreground">No running intents</p>}
+            {running.length === 0 && <p className="text-sm text-muted-foreground">{t("No running intents")}</p>}
           </CardContent>
         </Card>
 
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-sm">
-              <AlertTriangleIcon className="size-4 text-amber-500" /> Needs attention
+              <AlertTriangleIcon className="size-4 text-amber-500" /> {t("Needs attention")}
             </CardTitle>
           </CardHeader>
           <CardContent className="grid grid-cols-2 gap-3 text-sm">
             <div>
               <div className="text-2xl font-semibold tabular-nums text-red-600">{taskFindings.length}</div>
-              <div className="text-xs text-muted-foreground">Confirmed vulnerabilities</div>
+              <div className="text-xs text-muted-foreground">{t("Confirmed vulnerabilities")}</div>
             </div>
             <div>
               <div className="text-2xl font-semibold tabular-nums text-blue-600">{running.length}</div>
-              <div className="text-xs text-muted-foreground">Running</div>
+              <div className="text-xs text-muted-foreground">{t("Running")}</div>
             </div>
             <div>
               <div className="text-2xl font-semibold tabular-nums">{open.length}</div>
-              <div className="text-xs text-muted-foreground">frontier open</div>
+              <div className="text-xs text-muted-foreground">{t("frontier open")}</div>
             </div>
             <div>
               <div className="text-2xl font-semibold tabular-nums text-red-600">{blocked.length}</div>
-              <div className="text-xs text-muted-foreground">Blocked intents</div>
+              <div className="text-xs text-muted-foreground">{t("Blocked intents")}</div>
             </div>
           </CardContent>
         </Card>
@@ -1004,7 +997,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-sm">
-              <BugIcon className="size-4 text-red-500" /> Recent findings
+              <BugIcon className="size-4 text-red-500" /> {t("Recent findings")}
             </CardTitle>
           </CardHeader>
           <CardContent className="flex flex-col gap-2">
@@ -1014,7 +1007,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                 <span className="min-w-0 flex-1 truncate">{f.summary}</span>
               </div>
             ))}
-            {taskFindings.length === 0 && <p className="text-sm text-muted-foreground">No findings yet</p>}
+            {taskFindings.length === 0 && <p className="text-sm text-muted-foreground">{t("No findings yet")}</p>}
           </CardContent>
         </Card>
       </div>
@@ -1025,12 +1018,14 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         <Card className="border-red-500/30">
           <CardHeader className="flex-row items-center justify-between gap-2 space-y-0">
             <CardTitle className="flex items-center gap-2 text-sm">
-              <AlertTriangleIcon className="size-4 text-red-500" /> Blocked/errored intents
-              <span className="text-xs font-normal text-muted-foreground">({blocked.length} in total, re-runnable)</span>
+              <AlertTriangleIcon className="size-4 text-red-500" /> {t("Blocked/errored intents")}
+              <span className="text-xs font-normal text-muted-foreground">
+                {t("({count} in total, re-runnable)", { count: blocked.length })}
+              </span>
             </CardTitle>
             <Button size="sm" variant="outline" disabled={rerunning.has("__all__")} onClick={() => void rerunAll()}>
               <RefreshCwIcon className={`size-3.5 ${rerunning.has("__all__") ? "animate-spin" : ""}`} />
-              Re-run all
+              {t("Re-run all")}
             </Button>
           </CardHeader>
           <CardContent className="flex flex-col gap-2">
@@ -1046,13 +1041,15 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                   onClick={() => void rerunOne(i.id)}
                 >
                   <RefreshCwIcon className={`size-3 ${rerunning.has(i.id) ? "animate-spin" : ""}`} />
-                  Re-run
+                  {t("Re-run")}
                 </Button>
               </div>
             ))}
             {blocked.length > 20 && (
               <p className="text-xs text-muted-foreground">
-                Only the first 20 are shown; click "Re-run all" to handle the remaining {blocked.length - 20}.
+                {t('Only the first 20 are shown; click "Re-run all" to handle the remaining {count}.', {
+                  count: blocked.length - 20,
+                })}
               </p>
             )}
           </CardContent>
@@ -1061,21 +1058,27 @@ export function OverviewTab({ taskId }: { taskId: string }) {
 
       {/* Stat cards */}
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-3">
-        <StatCard label="Open intents" value={open.length} icon={ShieldCheckIcon} sub="frontier open" />
-        <StatCard label="Confirmed findings" value={taskFindings.length} icon={BugIcon} sub="this task" />
-        <StatCard label="Total intents" value={intents.length} icon={AlertTriangleIcon} sub="all intents of this task" />
+        <StatCard label={t("Open intents")} value={open.length} icon={ShieldCheckIcon} sub={t("frontier open")} />
+        <StatCard label={t("Confirmed findings")} value={taskFindings.length} icon={BugIcon} sub={t("this task")} />
+        <StatCard
+          label={t("Total intents")}
+          value={intents.length}
+          icon={AlertTriangleIcon}
+          sub={t("all intents of this task")}
+        />
       </div>
     </div>
   );
 }
 
 const TASK_RULE_KIND_OPTIONS: { value: AssetInterceptKind; label: string; placeholder: string }[] = [
-  { value: "exact_domain", label: "Domain (exact)", placeholder: "example.gov.cn" },
-  { value: "exact_ip", label: "IP (exact)", placeholder: "203.0.113.10" },
-  { value: "exact_url", label: "URL (exact)", placeholder: "https://example.com/login" },
-  { value: "fuzzy_domain", label: "Domain (fuzzy)", placeholder: ".gov.cn" },
-  { value: "fuzzy_ip", label: "IP (fuzzy)", placeholder: "203.0.113." },
-  { value: "fuzzy_url", label: "URL (fuzzy)", placeholder: "/admin" },
+  { value: "exact_domain", label: t("Domain (exact)"), placeholder: "example.gov.cn" },
+  { value: "exact_ip", label: t("IP (exact)"), placeholder: "203.0.113.10" },
+  { value: "exact_url", label: t("URL (exact)"), placeholder: "https://example.com/login" },
+  { value: "domain_suffix", label: t("Domain (suffix)"), placeholder: "example.com" },
+  { value: "fuzzy_domain", label: t("Domain (fuzzy)"), placeholder: ".gov.cn" },
+  { value: "fuzzy_ip", label: t("IP (fuzzy)"), placeholder: "203.0.113." },
+  { value: "fuzzy_url", label: t("URL (fuzzy)"), placeholder: "/admin" },
   { value: "cidr", label: "CIDR", placeholder: "192.168.0.0/16" },
 ];
 
@@ -1086,35 +1089,88 @@ const TASK_RULE_KIND_LABEL: Record<AssetInterceptKind, string> = Object.fromEntr
 // TaskInterceptRulesCard manages "task-level asset intercept / allow rules" on the task detail overview:
 // list + add + inline edit + delete + enable toggle. Rules apply to this task only and never enter the global table.
 function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
-  const [rules, setRules] = React.useState<AssetInterceptRule[]>([]);
-  const [busy, setBusy] = React.useState(false);
-  const [err, setErr] = React.useState("");
-  const [newAction, setNewAction] = React.useState<"block" | "allow">("block");
-  const [newKind, setNewKind] = React.useState<AssetInterceptKind>("fuzzy_domain");
-  const [newPattern, setNewPattern] = React.useState("");
-  const [newNote, setNewNote] = React.useState("");
-  const [editId, setEditId] = React.useState<number | null>(null);
-  const [editAction, setEditAction] = React.useState<"block" | "allow">("block");
-  const [editKind, setEditKind] = React.useState<AssetInterceptKind>("fuzzy_domain");
-  const [editPattern, setEditPattern] = React.useState("");
-  const [editNote, setEditNote] = React.useState("");
+  const [state, dispatch] = React.useReducer(taskInterceptRulesCardReducer, initialTaskInterceptRulesCardState);
+  const { rules } = state;
+  const { pending: busy, error: err } = state.requests.save;
+  const { action: newAction, kind: newKind, pattern: newPattern, note: newNote } = state.form;
+  const { id: editId, action: editAction, kind: editKind, pattern: editPattern, note: editNote } = state.editor;
+  // The gate is its own read and its own write, so it keeps local state beside the reducer.
+  // targetGate is undefined until the task row is read, so the switch never shows a guessed state.
+  const [targetGate, setTargetGate] = React.useState<boolean | undefined>(undefined);
+  const [taskFinished, setTaskFinished] = React.useState(false);
+  const [gateBusy, setGateBusy] = React.useState(false);
+  const [gateErr, setGateErr] = React.useState("");
+  // Switching between two task details keeps this card mounted, so a response can arrive after the
+  // operator moved to another task. Two things guard every state write: taskIdRef names the task the
+  // card shows now (a write started for the previous task returns early), and the request counters drop
+  // a response that a newer request for the same task has already superseded.
+  const taskIdRef = React.useRef(taskId);
+  taskIdRef.current = taskId;
+  const rulesRequestRef = React.useRef(0);
+  const gateRequestRef = React.useRef(0);
 
   const load = React.useCallback(async () => {
+    if (taskIdRef.current !== taskId) return;
+    const request = ++rulesRequestRef.current;
     try {
-      setRules(await api.taskInterceptRules(taskId));
+      const next = await api.taskInterceptRules(taskId);
+      if (taskIdRef.current !== taskId || rulesRequestRef.current !== request) return;
+      dispatch({ type: "rulesLoaded", rules: next });
     } catch {
       // Ignore transient errors
     }
   }, [taskId]);
 
+  const loadGate = React.useCallback(async () => {
+    if (taskIdRef.current !== taskId) return;
+    const request = ++gateRequestRef.current;
+    setGateErr("");
+    try {
+      const task = await api.task(taskId);
+      if (taskIdRef.current !== taskId || gateRequestRef.current !== request) return;
+      // A backend that omits the field reads as unknown, never as "off".
+      setTargetGate(typeof task.target_gate === "boolean" ? task.target_gate : undefined);
+      setTaskFinished(task.status === "done" || task.status === "failed" || task.status === "timeout");
+    } catch (e) {
+      if (taskIdRef.current !== taskId || gateRequestRef.current !== request) return;
+      setTargetGate(undefined);
+      setGateErr((e as Error).message);
+    }
+  }, [taskId]);
+
+  // The rules and the gate are read separately: a failure in one must not hide the other, and a failed
+  // gate read must never leave the switch disabled with no way to retry. The gate state is dropped on a
+  // task switch so the switch cannot show, or write, the previous task's value.
   React.useEffect(() => {
+    setTargetGate(undefined);
+    setTaskFinished(false);
+    setGateErr("");
+    setGateBusy(false);
     void load();
-  }, [load]);
+    void loadGate();
+  }, [load, loadGate]);
+
+  // toggleTargetGate flips the task's target gate. The API answers the patched task, so the switch shows
+  // the state the backend actually stored rather than the one that was clicked.
+  async function toggleTargetGate(next: boolean) {
+    const request = ++gateRequestRef.current;
+    setGateBusy(true);
+    setGateErr("");
+    try {
+      const task = await api.setTaskTargetGate(taskId, next);
+      if (taskIdRef.current !== taskId || gateRequestRef.current !== request) return;
+      setTargetGate(typeof task.target_gate === "boolean" ? task.target_gate : undefined);
+    } catch (e) {
+      if (taskIdRef.current !== taskId || gateRequestRef.current !== request) return;
+      setGateErr((e as Error).message);
+    } finally {
+      if (taskIdRef.current === taskId && gateRequestRef.current === request) setGateBusy(false);
+    }
+  }
 
   async function add() {
     if (!newPattern.trim()) return;
-    setBusy(true);
-    setErr("");
+    dispatch({ type: "request/started", key: "save" });
     try {
       await api.createTaskInterceptRule(taskId, {
         action: newAction,
@@ -1123,29 +1179,26 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
         note: newNote.trim(),
         enabled: true,
       });
-      setNewPattern("");
-      setNewNote("");
+      if (taskIdRef.current !== taskId) return;
+      dispatch({ type: "ruleAdded" });
       await load();
     } catch (e) {
-      setErr((e as Error).message);
+      if (taskIdRef.current !== taskId) return;
+      dispatch({ type: "request/failed", key: "save", error: (e as Error).message });
     } finally {
-      setBusy(false);
+      // The pending flag is shared state, so it is always cleared: a request that belongs to the
+      // previous task must not leave the next task's form disabled.
+      dispatch({ type: "request/finished", key: "save" });
     }
   }
 
   function startEdit(r: AssetInterceptRule) {
-    setEditId(r.id);
-    setEditAction(r.action ?? "block");
-    setEditKind(r.kind);
-    setEditPattern(r.pattern);
-    setEditNote(r.note);
-    setErr("");
+    dispatch({ type: "editStarted", rule: r });
   }
 
   async function saveEdit(r: AssetInterceptRule) {
     if (!editPattern.trim()) return;
-    setBusy(true);
-    setErr("");
+    dispatch({ type: "request/started", key: "save" });
     try {
       await api.updateTaskInterceptRule(taskId, r.id, {
         action: editAction,
@@ -1154,17 +1207,19 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
         note: editNote.trim(),
         enabled: r.enabled,
       });
-      setEditId(null);
+      if (taskIdRef.current !== taskId) return;
+      dispatch({ type: "ruleSaved" });
       await load();
     } catch (e) {
-      setErr((e as Error).message);
+      if (taskIdRef.current !== taskId) return;
+      dispatch({ type: "request/failed", key: "save", error: (e as Error).message });
     } finally {
-      setBusy(false);
+      dispatch({ type: "request/finished", key: "save" });
     }
   }
 
   async function remove(r: AssetInterceptRule) {
-    setRules((prev) => prev.filter((x) => x.id !== r.id));
+    dispatch({ type: "ruleRemoved", id: r.id });
     try {
       await api.deleteTaskInterceptRule(taskId, r.id);
     } catch {
@@ -1173,7 +1228,7 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
   }
 
   async function toggle(r: AssetInterceptRule) {
-    setRules((prev) => prev.map((x) => (x.id === r.id ? { ...x, enabled: !x.enabled } : x)));
+    dispatch({ type: "ruleToggled", id: r.id });
     try {
       await api.toggleTaskInterceptRule(taskId, r.id, !r.enabled);
     } catch {
@@ -1181,26 +1236,91 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
     }
   }
 
+  // Only an enabled block rule is affected by the gate; an allow rule or a switched-off rule is not, so the
+  // amber warning below must not fire for them.
+  const blockRuleCount = rules.filter((r) => r.enabled && r.action !== "allow").length;
   const placeholder = TASK_RULE_KIND_OPTIONS.find((o) => o.value === newKind)?.placeholder ?? "";
 
   return (
     <Card>
       <CardHeader>
         <CardTitle className="flex items-center gap-2 text-base">
-          <ShieldCheckIcon className="size-4 text-sky-500" /> Task-level asset intercept / allow
+          <ShieldCheckIcon className="size-4 text-sky-500" /> {t("Task-level asset intercept / allow")}
           <span className="text-muted-foreground text-xs font-normal">
-            (this task only, never global; block rules evaluate before allow rules, {rules.length} in total)
+            {t("(this task only, never global; block rules evaluate before allow rules, {count} in total)", {
+              count: rules.length,
+            })}
           </span>
         </CardTitle>
       </CardHeader>
       <CardContent className="flex flex-col gap-3">
+        {/* Target gate: the switch that decides whether the block rules below are matched against outbound
+            network targets at all. It is editable mid-run; the next tool call reads the new value. */}
+        <div className="flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-2 text-sm">
+          <Switch
+            id={`task-target-gate-${taskId}`}
+            aria-describedby={`task-target-gate-note-${taskId}`}
+            checked={targetGate === true}
+            disabled={gateBusy || targetGate === undefined || taskFinished}
+            onCheckedChange={(checked) => void toggleTargetGate(checked)}
+          />
+          <label htmlFor={`task-target-gate-${taskId}`} className="cursor-pointer font-medium">
+            {t("Target gate (approve outbound network targets)")}
+          </label>
+          <span
+            id={`task-target-gate-note-${taskId}`}
+            className={`text-xs ${
+              targetGate === false && blockRuleCount > 0
+                ? "text-amber-600 dark:text-amber-400"
+                : "text-muted-foreground"
+            }`}
+          >
+            {targetGate === undefined
+              ? gateErr
+                ? t("The gate state could not be read.")
+                : t("Reading the gate state…")
+              : targetGate
+                ? t(
+                    "On: a block rule stops the call before it runs. A target that no approval pin covers waits about five minutes for your decision, then the call is refused.",
+                  )
+                : blockRuleCount > 0
+                  ? t(
+                      "Off: outbound connections are not checked, so the block rules below are NOT evaluated for network targets. Turn the gate on to enforce them.",
+                    )
+                  : t("Off: outbound connections are not checked against these rules.")}
+          </span>
+          {targetGate === undefined && gateErr && (
+            <Button size="sm" variant="ghost" className="h-6 shrink-0 px-1.5" onClick={() => void loadGate()}>
+              <RefreshCwIcon className="size-3.5" /> {t("Retry")}
+            </Button>
+          )}
+          {gateErr && targetGate !== undefined && <span className="text-xs text-red-500">{gateErr}</span>}
+          {taskFinished && (
+            <span className="text-muted-foreground text-xs">
+              {t("This task has finished, so no tool call reads this gate.")}
+            </span>
+          )}
+        </div>
+        <p className="text-muted-foreground text-xs">
+          {t(
+            "Allow rules do not apply to this gate: they set asset scope and the sandbox egress list. The gate asks for every target until an approval pins it.",
+          )}
+        </p>
         {/* Add form */}
         <div className="flex flex-wrap items-center gap-2">
-          <NativeSelect size="sm" value={newAction} onChange={(e) => setNewAction(e.target.value as "block" | "allow")}>
-            <NativeSelectOption value="block">Block</NativeSelectOption>
-            <NativeSelectOption value="allow">Allow</NativeSelectOption>
+          <NativeSelect
+            size="sm"
+            value={newAction}
+            onChange={(e) => dispatch({ type: "formChanged", patch: { action: e.target.value as "block" | "allow" } })}
+          >
+            <NativeSelectOption value="block">{t("Block")}</NativeSelectOption>
+            <NativeSelectOption value="allow">{t("Allow")}</NativeSelectOption>
           </NativeSelect>
-          <NativeSelect size="sm" value={newKind} onChange={(e) => setNewKind(e.target.value as AssetInterceptKind)}>
+          <NativeSelect
+            size="sm"
+            value={newKind}
+            onChange={(e) => dispatch({ type: "formChanged", patch: { kind: e.target.value as AssetInterceptKind } })}
+          >
             {TASK_RULE_KIND_OPTIONS.map((o) => (
               <NativeSelectOption key={o.value} value={o.value}>
                 {o.label}
@@ -1211,7 +1331,7 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
             className="h-7 min-w-56 flex-1 text-sm"
             placeholder={placeholder}
             value={newPattern}
-            onChange={(e) => setNewPattern(e.target.value)}
+            onChange={(e) => dispatch({ type: "formChanged", patch: { pattern: e.target.value } })}
             onKeyDown={(e) => {
               if (e.key === "Enter") void add();
             }}
@@ -1219,13 +1339,13 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
           />
           <Input
             className="h-7 w-36 text-sm"
-            placeholder="Note (optional)"
+            placeholder={t("Note (optional)")}
             value={newNote}
-            onChange={(e) => setNewNote(e.target.value)}
+            onChange={(e) => dispatch({ type: "formChanged", patch: { note: e.target.value } })}
             disabled={busy}
           />
           <Button size="sm" variant="outline" disabled={busy || !newPattern.trim()} onClick={() => void add()}>
-            <PlusIcon className="size-3.5" /> Add
+            <PlusIcon className="size-3.5" /> {t("Add")}
           </Button>
           {err && <span className="text-xs text-red-500">{err}</span>}
         </div>
@@ -1238,15 +1358,19 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
                   <NativeSelect
                     size="sm"
                     value={editAction}
-                    onChange={(e) => setEditAction(e.target.value as "block" | "allow")}
+                    onChange={(e) =>
+                      dispatch({ type: "editorChanged", patch: { action: e.target.value as "block" | "allow" } })
+                    }
                   >
-                    <NativeSelectOption value="block">Block</NativeSelectOption>
-                    <NativeSelectOption value="allow">Allow</NativeSelectOption>
+                    <NativeSelectOption value="block">{t("Block")}</NativeSelectOption>
+                    <NativeSelectOption value="allow">{t("Allow")}</NativeSelectOption>
                   </NativeSelect>
                   <NativeSelect
                     size="sm"
                     value={editKind}
-                    onChange={(e) => setEditKind(e.target.value as AssetInterceptKind)}
+                    onChange={(e) =>
+                      dispatch({ type: "editorChanged", patch: { kind: e.target.value as AssetInterceptKind } })
+                    }
                   >
                     {TASK_RULE_KIND_OPTIONS.map((o) => (
                       <NativeSelectOption key={o.value} value={o.value}>
@@ -1257,19 +1381,19 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
                   <Input
                     className="h-7 min-w-56 flex-1 text-sm"
                     value={editPattern}
-                    onChange={(e) => setEditPattern(e.target.value)}
+                    onChange={(e) => dispatch({ type: "editorChanged", patch: { pattern: e.target.value } })}
                     onKeyDown={(e) => {
                       if (e.key === "Enter") void saveEdit(r);
-                      if (e.key === "Escape") setEditId(null);
+                      if (e.key === "Escape") dispatch({ type: "editCancelled" });
                     }}
                     disabled={busy}
                     autoFocus
                   />
                   <Input
                     className="h-7 w-36 text-sm"
-                    placeholder="Note (optional)"
+                    placeholder={t("Note (optional)")}
                     value={editNote}
-                    onChange={(e) => setEditNote(e.target.value)}
+                    onChange={(e) => dispatch({ type: "editorChanged", patch: { note: e.target.value } })}
                     disabled={busy}
                   />
                   <Button
@@ -1286,7 +1410,7 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
                     variant="ghost"
                     className="h-6 shrink-0 px-1.5"
                     disabled={busy}
-                    onClick={() => setEditId(null)}
+                    onClick={() => dispatch({ type: "editCancelled" })}
                   >
                     <XIcon className="size-3.5" />
                   </Button>
@@ -1300,7 +1424,7 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
                         : "bg-red-500/15 text-red-600 dark:text-red-400"
                     }`}
                   >
-                    {r.action === "allow" ? "Allow" : "Block"}
+                    {r.action === "allow" ? t("Allow") : t("Block")}
                   </span>
                   <span className="text-muted-foreground shrink-0 text-xs">{TASK_RULE_KIND_LABEL[r.kind]}</span>
                   <code className="bg-muted min-w-0 flex-1 truncate rounded px-1.5 py-0.5 text-xs">{r.pattern}</code>
@@ -1332,7 +1456,9 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
           </div>
         ) : (
           <p className="text-muted-foreground text-sm">
-            No task-level rules. A "Block" hit forbids testing; "Allow" is a whitelist — once configured, this task only permits assets that match an allow rule (no whitelist when unconfigured).
+            {t(
+              'No task-level rules. A "Block" hit forbids testing; "Allow" is a whitelist — once configured, this task only permits assets that match an allow rule (no whitelist when unconfigured).',
+            )}
           </p>
         )}
       </CardContent>

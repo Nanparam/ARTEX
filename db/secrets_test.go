@@ -39,7 +39,11 @@ func TestSecretBoxCrypto(t *testing.T) {
 		t.Fatal("empty must stay empty")
 	}
 	sealed, err := b.seal(colMCPEnv, `{"b":1, "a":"tok"}`)
-	if err != nil || !isSealed(colMCPEnv, sealed) || strings.Contains(sealed, "tok") {
+	// The ciphertext is base64 of random bytes, so any short lowercase substring can
+	// appear in it by chance: a CI run failed when the sealed value happened to
+	// contain "tok". Check the canonical plaintext instead, which the base64
+	// alphabet cannot reproduce.
+	if err != nil || !isSealed(colMCPEnv, sealed) || strings.Contains(sealed, `"a":"tok"`) {
 		t.Fatalf("not sealed: %s %v", sealed, err)
 	}
 	if p, err := b.open(colMCPEnv, sealed); err != nil || p != `{"a":"tok","b":1}` {
@@ -200,7 +204,7 @@ func assertPlainReads(t *testing.T, d *DB, r secretRows) {
 func TestSecretsAtRestWriteRead(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
+		SkipPGUnavailable(t, err)
 	}
 	t.Cleanup(func() { d.Close() }) // after the fixture cleanup
 	r := secretFixture(t, d, false)
@@ -214,7 +218,7 @@ func TestSecretsAtRestWriteRead(t *testing.T) {
 func TestSecretsBackfillLegacyAndKeyChecks(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
+		SkipPGUnavailable(t, err)
 	}
 	t.Cleanup(func() { d.Close() }) // after the fixture cleanup
 	r := secretFixture(t, d, true)
@@ -287,7 +291,7 @@ func encryptedCount(t *testing.T, d *DB, dir string) int {
 func TestSecretSettingsEmptyAndClear(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
+		SkipPGUnavailable(t, err)
 	}
 	t.Cleanup(func() {
 		d.Exec(deleteSecretSettings)

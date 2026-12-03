@@ -8,6 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -85,6 +88,8 @@ type TrafficEvidenceSnapshot struct {
 	RespHash        string    `json:"resp_hash"`
 	ReqLen          int64     `json:"req_len"`
 	RespLen         int64     `json:"resp_len"`
+	Rewritten       bool      `json:"rewritten,omitempty"`
+	RewriteRuleIDs  []int64   `json:"rewrite_rule_ids,omitempty"`
 	CreatedAt       time.Time `json:"created_at"`
 }
 
@@ -131,9 +136,32 @@ func TrafficSnapshotID(snapshot TrafficEvidenceSnapshot) string {
 	snapshot = snapshot.Normalize()
 	snapshot.ID = ""
 	snapshot.CreatedAt = time.Time{}
+	snapshot.Rewritten = false
+	snapshot.RewriteRuleIDs = nil
 	raw, _ := json.Marshal(snapshot)
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
+}
+
+func sortedUniqueInt64(ids []int64) []int64 {
+	if len(ids) == 0 {
+		return nil
+	}
+	out := slices.Clone(ids)
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func formatBigintArray(ids []int64) string {
+	ids = sortedUniqueInt64(ids)
+	if len(ids) == 0 {
+		return "{}"
+	}
+	parts := make([]string, len(ids))
+	for i, id := range ids {
+		parts[i] = strconv.FormatInt(id, 10)
+	}
+	return "{" + strings.Join(parts, ",") + "}"
 }
 
 // LockTaskEvidenceTx serializes writes with archive queueing (which locks the
@@ -205,9 +233,9 @@ func InsertEvidenceSnapshotTx(tx *sql.Tx, s TrafficEvidenceSnapshot) error {
 		return err
 	}
 	_, err = tx.Exec(`INSERT INTO traffic_evidence_snapshots
-(id,source_traffic_id,captured_at,url,method,status,content_type,req_head,resp_head,req_hash,resp_hash,req_len,resp_len,created_at)
-VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT(id) DO NOTHING`,
-		s.ID, s.SourceTrafficID, s.CapturedAt, s.URL, s.Method, s.Status, s.ContentType, reqHead, respHead, s.ReqHash, s.RespHash, s.ReqLen, s.RespLen, s.CreatedAt)
+(id,source_traffic_id,captured_at,url,method,status,content_type,req_head,resp_head,req_hash,resp_hash,req_len,resp_len,created_at,rewritten,rewrite_rule_ids)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::bigint[]) ON CONFLICT(id) DO NOTHING`,
+		s.ID, s.SourceTrafficID, s.CapturedAt, s.URL, s.Method, s.Status, s.ContentType, reqHead, respHead, s.ReqHash, s.RespHash, s.ReqLen, s.RespLen, s.CreatedAt, s.Rewritten, formatBigintArray(s.RewriteRuleIDs))
 	return err
 }
 
@@ -386,6 +414,10 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 			return nil, errors.New("intent_id must be an intent of this task (intents of associated tasks are read-only)")
 		}
 	}
+	// The severity comes from the model as free text. Store the canonical level
+	// ("High" -> "high"): the severity counters and the min_severity filter of
+	// the notification channels compare it exactly.
+	in.Severity = strings.ToLower(strings.TrimSpace(in.Severity))
 	payload, _ := json.Marshal(map[string]any{"vulnclass": in.VulnClass, "name": in.Name, "severity": in.Severity, "summary": in.Summary, "evidence": map[string]any{"by": in.Worker, "poc": in.Evidence}})
 	out := &RecordedFinding{}
 	if err := tx.QueryRow(`INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin)
@@ -479,6 +511,192 @@ func (s *ExplorationStore) PopulateFindingTrafficIDs(nodes []*Node) error {
 		n.FindingID, n.FindingNodeID, n.TrafficCount = findingID, nodeID, count
 	}
 	return rows.Err()
+}
+
+// FindingProofCheck is the server-side verification result for prove_goal when
+// the evidence node is a finding (#124, P4.3).
+type FindingProofCheck struct {
+	Proven            bool
+	FindingID         int64
+	MatchedTrafficIDs []string
+	Reason            string
+}
+
+// VerifyFindingProofForNode recomputes from current finding_traffic_bindings
+// whether the finding for nodeID has at least one real bound traffic_ref whose
+// host matches the finding's linked assets. A finding without linked assets (or
+// whose assets carry no host) is never proven.
+// Each bound traffic_ref's source_traffic_id must also exist in the live
+// capture store according to exchangeExists. A nil exchangeExists or any
+// lookup error fails closed by returning an error.
+func (s *ExplorationStore) VerifyFindingProofForNode(
+	ctx context.Context,
+	nodeID int64,
+	exchangeExists func(ctx context.Context, trafficID string) (bool, error),
+) (*FindingProofCheck, error) {
+	if s == nil || s.db == nil {
+		return nil, errors.New("exploration store is unavailable")
+	}
+	var (
+		findingID int64
+		assetRaw  []byte
+	)
+	err := s.db.QueryRowContext(ctx, `SELECT id, COALESCE(asset_ids,'[]'::jsonb) FROM findings WHERE node_id=$1`, nodeID).Scan(&findingID, &assetRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return &FindingProofCheck{
+			Proven: false,
+			Reason: "no finding record or bound traffic evidence exists for this node",
+		}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var assetIDs []int64
+	_ = json.Unmarshal(assetRaw, &assetIDs)
+
+	rows, err := s.db.QueryContext(ctx, `
+SELECT COALESCE(s.source_traffic_id,''), COALESCE(s.url,'')
+FROM finding_traffic_bindings b
+JOIN traffic_evidence_snapshots s ON s.id = b.snapshot_id
+WHERE b.finding_id = $1
+ORDER BY b.position, b.id`, findingID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	type boundSnap struct {
+		trafficID string
+		rawURL    string
+	}
+	var snaps []boundSnap
+	for rows.Next() {
+		var bs boundSnap
+		if err := rows.Scan(&bs.trafficID, &bs.rawURL); err != nil {
+			return nil, err
+		}
+		snaps = append(snaps, bs)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(snaps) == 0 {
+		return &FindingProofCheck{
+			Proven:    false,
+			FindingID: findingID,
+			Reason:    "finding has no bound traffic_ref",
+		}, nil
+	}
+	// Without a linked asset there is no target to match the bound traffic
+	// against, so any traffic would prove the finding. Fail closed: the finding
+	// stays recorded and visible but cannot close a goal.
+	if len(assetIDs) == 0 {
+		return &FindingProofCheck{
+			Proven:    false,
+			FindingID: findingID,
+			Reason:    "finding has no linked asset (asset_ids is empty), so its bound traffic cannot be matched to a target",
+		}, nil
+	}
+
+	var assetHosts []string
+	var assetRootDomains []string
+	if len(assetIDs) > 0 {
+		assets, err := s.db.Assets().GetByIDs(assetIDs)
+		if err != nil {
+			return nil, fmt.Errorf("load finding assets: %w", err)
+		}
+		for _, a := range assets {
+			addHost := func(h string) {
+				h = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h), "."))
+				if h != "" {
+					assetHosts = append(assetHosts, h)
+				}
+			}
+			if a.Type == "root_domain" && strings.TrimSpace(a.Domain) != "" {
+				assetRootDomains = append(assetRootDomains, strings.ToLower(strings.TrimSuffix(strings.TrimSpace(a.Domain), ".")))
+			}
+			addHost(a.Domain)
+			addHost(a.IP)
+			for _, bd := range a.BoundDomains {
+				addHost(bd)
+			}
+			if a.URL != "" {
+				if u, err := url.Parse(a.URL); err == nil {
+					addHost(u.Hostname())
+				}
+			}
+		}
+	}
+	if len(assetHosts) == 0 && len(assetRootDomains) == 0 {
+		return &FindingProofCheck{
+			Proven:    false,
+			FindingID: findingID,
+			Reason:    "finding's linked assets have no host to match its bound traffic against",
+		}, nil
+	}
+
+	hostMatchesFinding := func(snapHost string) bool {
+		if slices.Contains(assetHosts, snapHost) {
+			return true
+		}
+		for _, rd := range assetRootDomains {
+			if snapHost == rd || strings.HasSuffix(snapHost, "."+rd) {
+				return true
+			}
+		}
+		return false
+	}
+
+	var matched []string
+	missingInCapture := false
+	hostMismatch := false
+	for _, sn := range snaps {
+		tid := strings.TrimSpace(sn.trafficID)
+		if tid == "" {
+			missingInCapture = true
+			continue
+		}
+		// Without a capture checker the ref cannot be verified: fail closed.
+		if exchangeExists == nil {
+			return nil, errors.New("traffic capture verification is unavailable")
+		}
+		ok, err := exchangeExists(ctx, tid)
+		if err != nil {
+			return nil, fmt.Errorf("traffic capture lookup failed for %q: %w", tid, err)
+		}
+		if !ok {
+			missingInCapture = true
+			continue
+		}
+		u, err := url.Parse(strings.TrimSpace(sn.rawURL))
+		if err != nil {
+			hostMismatch = true
+			continue
+		}
+		snapHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+		if snapHost == "" || !hostMatchesFinding(snapHost) {
+			hostMismatch = true
+			continue
+		}
+		matched = append(matched, tid)
+	}
+	if len(matched) > 0 {
+		return &FindingProofCheck{
+			Proven:            true,
+			FindingID:         findingID,
+			MatchedTrafficIDs: matched,
+		}, nil
+	}
+	reason := "finding has no verified bound traffic_ref"
+	if hostMismatch && !missingInCapture {
+		reason = "bound traffic host does not match any asset of the finding"
+	} else if missingInCapture {
+		reason = "bound traffic_ref does not exist in this task's capture"
+	}
+	return &FindingProofCheck{
+		Proven:    false,
+		FindingID: findingID,
+		Reason:    reason,
+	}, nil
 }
 
 func (d *DB) SetFindingReportVersionByNodeID(ctx context.Context, nodeID int64, report string, version *int64) (n int64, err error) {

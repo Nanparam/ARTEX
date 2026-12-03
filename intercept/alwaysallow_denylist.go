@@ -27,6 +27,8 @@ var alwaysAllowDenylist = func() map[string]bool {
 		// package managers and build tools: run package scripts and hooks
 		"npm npx pnpm yarn bunx corepack pip pipx uv uvx poetry conda composer gem bundle bundler rake cargo go " +
 			"mvn gradle dotnet apt apt-get dpkg dnf yum rpm pacman apk brew snap flatpak",
+		// version control and build generators: run hooks, aliases and script files
+		"git cmake ctest cpack",
 		// orchestration: run images, playbooks and plans
 		"docker docker-compose podman nerdctl kubectl helm ansible ansible-playbook terraform pulumi vagrant",
 		// destructive
@@ -34,7 +36,7 @@ var alwaysAllowDenylist = func() map[string]bool {
 			"iptables ip6tables nft ufw mount umount swapoff shutdown reboot poweroff halt init telinit crontab " +
 			"insmod rmmod modprobe",
 	} {
-		for _, name := range strings.Fields(group) {
+		for name := range strings.FieldsSeq(group) {
 			m[name] = true
 		}
 	}

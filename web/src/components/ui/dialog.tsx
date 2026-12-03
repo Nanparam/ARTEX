@@ -3,7 +3,8 @@
 import * as React from "react"
 import { Dialog as DialogPrimitive } from "radix-ui"
 
-import { cn, radixOverlayWasOpenAtPointerDown } from "@/lib/utils"
+import { cn, preventDismissUnlessOverlayClick } from "@/lib/utils"
+import { t } from "@/i18n"
 import { Button } from "@/components/ui/button"
 import { XIcon } from "lucide-react"
 
@@ -61,16 +62,9 @@ function DialogContent({
       <DialogOverlay />
       <DialogPrimitive.Content
         data-slot="dialog-content"
-        // The only condition that closes the dialog: the click hits the overlay (the gray backdrop) itself, and no Radix popover
-        // (Select dropdown etc.) is open at that moment. Every other "outside interaction" is blocked (Esc and the ✕ at the top-right still close it):
-        //  · clicking an option in the popover → target is not the overlay → blocked;
-        //  · clicking outside the dialog or on the overlay to dismiss an open popover → a popover is open → blocked (dismiss only the popover, keep the dialog);
-        //  · when the popover closes, Radix misreads the focus move as focus leaving → target is not the overlay → blocked.
-        // (onInteractOutside fires on both the pointer and focus paths.) Callers can still append their own logic.
+        // Close only on an overlay click with no popover open (see lib/utils.ts). Callers can still append their own logic.
         onInteractOutside={(e) => {
-          const target = e.detail.originalEvent.target as Element | null
-          const onOverlay = !!target?.closest?.("[data-slot='dialog-overlay']")
-          if (!onOverlay || radixOverlayWasOpenAtPointerDown()) e.preventDefault()
+          preventDismissUnlessOverlayClick(e, "dialog-overlay")
           onInteractOutside?.(e)
         }}
         className={cn(
@@ -89,7 +83,7 @@ function DialogContent({
             >
               <XIcon
               />
-              <span className="sr-only">Close</span>
+              <span className="sr-only">{t("Close")}</span>
             </Button>
           </DialogPrimitive.Close>
         )}
@@ -128,7 +122,7 @@ function DialogFooter({
       {children}
       {showCloseButton && (
         <DialogPrimitive.Close asChild>
-          <Button variant="outline">Close</Button>
+          <Button variant="outline">{t("Close")}</Button>
         </DialogPrimitive.Close>
       )}
     </div>
