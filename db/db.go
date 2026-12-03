@@ -277,6 +277,13 @@ var builtinAgents = []builtinAgent{
 	// full pentest chain alone from recon to wrap-up, planning, executing and
 	// verifying by itself. Interactive shell is on by default.
 	{"pentest", "Penetration Testing", "assistant", "Solo pentest agent: single-handedly walks the full chain from recon → attack surface → deep exploitation → verification → wrap-up, with its own planning, execution, and adversarial verification.", nil, true, intp(0)},
+	// Defensive SOC triage profiles. role="assistant" keeps them OUT of the
+	// autonomous offensive orchestration loop (driven by planner/worker roles); they
+	// run chat-page / MCP-driven. interactive_shell=false (no offensive shell). The
+	// soc_planner's 4–6 turn budget is seeded as max_turns=6 below (soc_defaults_v1).
+	{"soc_planner", "SOC Triage Planner", "assistant", "Defensive Tier-2 SOC triage planner: coordinates investigation of a single Microsoft Sentinel incident, reaches an evidence-backed verdict within a strict 4–6 turn budget, and dispatches one approval-gated response request. No offensive exploration or direct containment.", nil, false, nil},
+	{"soc_investigator", "SOC Investigation Worker", "assistant", "Read-only SOC investigation worker: executes Planner-assigned Microsoft Sentinel MCP data-retrieval tasks (incidents, alerts, bounded Advanced Hunting KQL, entity analysis) and returns factual summaries. No shell, no probing, no writes.", nil, false, nil},
+	{"soc_responder", "SOC Response Worker", "assistant", "Bounded SOC response worker: formats the Planner's verdict into a validated JSON payload and submits it once to the external Azure Logic App SOAR endpoint. Containment actions are flagged for human approval; no raw KQL or Sentinel admin APIs.", nil, false, nil},
 }
 
 // seedBuiltins inserts the fixed built-in agents and their variable catalog (idempotent).
@@ -319,6 +326,15 @@ ON CONFLICT (agent_id, var_name) DO UPDATE
 			return fmt.Errorf("seed interactive_shell defaults: %w", err)
 		}
 		_ = d.SetSetting("interactive_shell_default_v1", "true")
+	}
+	// Seed the defensive SOC planner's strict 4–6 turn budget ONCE (max_turns=6),
+	// guarded by a settings flag so a later user change in System → Agents is
+	// respected and never clobbered on restart (same pattern as interactive_shell).
+	if v, _, _ := d.GetSetting("soc_defaults_v1"); v != "true" {
+		if _, err := d.Exec(`UPDATE agents SET max_turns=6 WHERE key='soc_planner'`); err != nil {
+			return fmt.Errorf("seed soc_planner max_turns default: %w", err)
+		}
+		_ = d.SetSetting("soc_defaults_v1", "true")
 	}
 	// Seed the built-in browser (Playwright) MCP once — DISABLED by default (the
 	// user enables it when needed), no proxy by default. The traffic-capture
